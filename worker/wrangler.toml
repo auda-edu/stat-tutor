@@ -3,7 +3,7 @@ main = "src/index.js"
 compatibility_date = "2026-11-01"
 
 [vars]
-ALLOWED_ORIGINS = "https://audachang.github.io"
+ALLOWED_ORIGINS = "https://auda-edu.github.io"
 MODEL = "claude-sonnet-5-5"
 DAILY_LIMIT_PER_IP = "80"
 DAILY_LIMIT_TOTAL = "2000"

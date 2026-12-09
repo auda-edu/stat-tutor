@@ -4,7 +4,7 @@
 學生先用自己的話解釋一個統計概念，AI 以蘇格拉底式提問追問最多三輪（不直接給答案），
 接著回答一題遷移題，最後依 0–3 規準評分（迷思／部分正確／正確／能遷移）。
 
-- 試用網址：https://audachang.github.io/stat-tutor/
+- 試用網址：https://auda-edu.github.io/stat-tutor/
 - 概念內容（標準答案、核心要素、常見迷思、題目、R 輸出、遷移題）：`concepts.js`
 - 後端：`worker/`（Cloudflare Worker）。提示詞在後端組成，API 金鑰只存在 Worker 的 secret。
 
@@ -34,7 +34,7 @@ Anthropic Messages API
    npx wrangler deploy
    ```
 3. 把 Worker 網址（例如 `https://stat-tutor.xxxx.workers.dev`）填進 `config.js` 的 `API_BASE`，推上 `main`。
-4. 審查者連結可直接帶入試用碼：`https://audachang.github.io/stat-tutor/?code=試用碼`
+4. 審查者連結可直接帶入試用碼：`https://auda-edu.github.io/stat-tutor/?code=試用碼`
 
 ## 研究版待辦
 
