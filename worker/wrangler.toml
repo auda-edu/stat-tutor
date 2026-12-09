@@ -1,0 +1,21 @@
+name = "stat-tutor"
+main = "src/index.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+ALLOWED_ORIGINS = "https://audachang.github.io"
+MODEL = "claude-sonnet-5-5"
+DAILY_LIMIT_PER_IP = "80"
+DAILY_LIMIT_TOTAL = "2000"
+
+# 建立後把 id 填進來：npx wrangler kv namespace create RL / LOGS
+# [[kv_namespaces]]
+# binding = "RL"
+# id = ""
+# [[kv_namespaces]]
+# binding = "LOGS"
+# id = ""
+
+# secrets（不要寫在這個檔案）：
+#   npx wrangler secret put ANTHROPIC_API_KEY
+#   npx wrangler secret put ACCESS_CODES   # 以逗號分隔，例如審查者試用碼

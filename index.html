@@ -1,0 +1,297 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>統計概念對話練習</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700&family=Noto+Serif+TC:wght@600;700&display=swap" rel="stylesheet">
+<style>
+/*
+VOICE: 安靜、精準的課堂工具，像一份會回話的統計講義。
+IDEA: 實驗記錄簿：左頁是題目與 R 輸出，右頁是逐輪對話紀錄。
+PICTURE: 對話本身就是畫面，置頂；R 輸出用等寬終端區塊呈現。
+COLOUR and TYPE: 白底黑字，普魯士藍為輔，胭脂紅只標迷思與評分；Noto Serif TC 標題、Noto Sans TC 內文。
+LAYOUT: 兩欄（題目｜對話），窄螢幕依序堆疊；下方為評分卡、紀錄表、教師筆記。
+*/
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaee);--mute:light-dark(#5b6170,#9aa1ad);--line:light-dark(#dde1e7,#2a2f38);--soft:light-dark(#f3f5f8,#171b22);--blue:light-dark(#0b4f8a,#7fb3e6);--red:light-dark(#c1121f,#ff6b74);--term:light-dark(#10131a,#05070a);--termink:#d8dee8}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Noto Sans TC",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Noto Serif TC",serif;line-height:1.2;margin:0;text-wrap:balance}
+h1{font-size:clamp(28px,4vw,40px)}h2{font-size:22px}h3{font-size:17px}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{border-bottom:1px solid var(--line);padding-bottom:20px}
+header p{margin:8px 0 0;color:var(--mute);max-width:70ch}
+.grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:28px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+.panel{border:1px solid var(--line);border-radius:10px;padding:20px;background:var(--bg)}
+label.f{display:block;font-size:14px;color:var(--mute);margin:0 0 6px}
+input[type=text],textarea{width:100%;font:16px/1.6 inherit;font-family:inherit;color:var(--ink);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+textarea{min-height:110px;resize:vertical}
+input:focus-visible,textarea:focus-visible,button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.seg{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 16px}
+.seg button{flex:1 1 140px}
+button{font:inherit;min-height:44px;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button[aria-pressed=true]{background:var(--blue);border-color:var(--blue);color:light-dark(#fff,#0f1217);font-weight:500}
+button.go{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:500}
+button:disabled{opacity:.45;cursor:not-allowed}
+.q{margin:18px 0 0;padding-top:18px;border-top:1px solid var(--line)}
+.q .tag{font-size:13px;color:var(--blue);font-weight:500}
+.q p{margin:6px 0 0}
+pre.r{background:var(--term);color:var(--termink);border-radius:8px;padding:14px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:12px 0 0;overflow-x:auto}
+.chat{display:flex;flex-direction:column;min-height:520px}
+.log{flex:1;display:flex;flex-direction:column;gap:14px;padding:4px 0 16px}
+.msg{max-width:88%;padding:12px 14px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.s{align-self:flex-end;background:var(--soft);border:1px solid var(--line)}
+.msg.b{align-self:flex-start;border-left:3px solid var(--blue);background:transparent;padding-left:14px;border-radius:0}
+.msg.t{align-self:stretch;max-width:none;border:1px dashed var(--blue);border-radius:10px}
+.msg .who{display:block;font-size:13px;color:var(--mute);margin-bottom:2px}
+.empty{color:var(--mute);margin:auto 0;text-align:center;padding:40px 10px}
+.composer{border-top:1px solid var(--line);padding-top:14px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
+.status{font-size:14px;color:var(--mute)}
+.meter{display:flex;gap:6px}.meter i{width:26px;height:6px;border-radius:3px;background:var(--line)}.meter i.on{background:var(--blue)}
+.score{display:none;margin-top:28px}
+.score.show{display:block}
+.sc{display:grid;grid-template-columns:auto minmax(0,1fr);gap:24px;align-items:center}
+.big{font-family:"Noto Serif TC",serif;font-size:clamp(56px,9vw,84px);line-height:1;color:var(--red)}
+.big small{font-size:22px;color:var(--mute)}
+.lvl{font-size:20px;font-weight:700}
+.rub{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}
+.rub div{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:13px;line-height:1.45}
+.rub div b{display:block;font-size:14px}
+.rub div.on{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red)}
+@media(max-width:600px){.rub{grid-template-columns:repeat(2,minmax(0,1fr))}.sc{grid-template-columns:minmax(0,1fr)}}
+.chips span{display:inline-block;font-size:13px;border:1px solid var(--red);color:var(--red);border-radius:999px;padding:1px 10px;margin:4px 6px 0 0}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:500;color:var(--mute)}
+td.n{text-align:right;white-space:nowrap}
+details{border-top:1px solid var(--line);padding-top:16px}
+summary{cursor:pointer;font-weight:500;min-height:44px;display:flex;align-items:center}
+.notes{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+@media(max-width:760px){.notes{grid-template-columns:minmax(0,1fr)}}
+.notes ul{padding-left:1.2em;margin:6px 0}
+.small{font-size:13px;color:var(--mute)}
+.warn{color:var(--red)}
+pre,.scroll{overflow-x:auto}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:6em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:5.5em;margin-inline-start:-6em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+@media(prefers-reduced-motion:no-preference){.msg{animation:in .25s ease-out}@keyframes in{from{opacity:0;transform:translateY(4px)}}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>統計概念對話練習</h1>
+<p>生物統計與 R 應用｜先用自己的話解釋，AI 助教會追問最多三輪，但不會直接告訴你答案。最後有一題遷移題，並依 0–3 規準評分。</p>
+</div></header>
+
+<main class="band"><div class="wrap">
+<div class="grid">
+  <section class="panel" aria-label="題目設定">
+    <label class="f" for="sid">學號或代號（匯出時用於辨識）</label>
+    <input type="text" id="sid" autocomplete="off" placeholder="例如 S01">
+    <div style="height:12px"></div>
+    <label class="f" for="acode">試用碼（審查者請見計畫書）</label>
+    <input type="text" id="acode" autocomplete="off" placeholder="請輸入試用碼">
+    <div style="height:16px"></div>
+    <label class="f">概念</label>
+    <div class="seg" id="cseg"></div>
+    <label class="f">模式</label>
+    <div class="seg" id="mseg"></div>
+    <button class="go" id="start">開始這一題</button>
+    <div class="q" id="qbox"></div>
+  </section>
+
+  <section class="panel chat" aria-label="對話">
+    <div class="row" style="margin:0 0 10px;justify-content:space-between">
+      <h2>對話</h2>
+      <div class="row" style="margin:0"><span class="status">追問輪數</span><div class="meter" id="meter"><i></i><i></i><i></i></div></div>
+    </div>
+    <div class="log" id="log" aria-live="polite"><p class="empty" id="empty">選好概念與模式後按「開始這一題」。</p></div>
+    <div class="composer">
+      <label class="f" for="ans" id="anslab">你的解釋</label>
+      <textarea id="ans" disabled placeholder="用你自己的話寫，不需要背定義。"></textarea>
+      <div class="row"><button class="go" id="send" disabled>送出</button><span class="status" id="st"></span></div>
+    </div>
+  </section>
+</div>
+
+<section class="panel score" id="score" aria-live="polite">
+  <div class="sc">
+    <div class="big" id="snum">–<small> / 3</small></div>
+    <div><div class="lvl" id="slvl"></div><p id="sjust" style="margin:6px 0 0"></p><div class="chips" id="smis"></div></div>
+  </div>
+  <div class="rub" id="rub"></div>
+</section>
+</div></main>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+  <div class="row" style="justify-content:space-between;margin-bottom:10px">
+    <h2>作答紀錄</h2>
+    <div class="row" style="margin:0">
+      <button id="xcsv">匯出 CSV</button><button id="xjson">匯出 JSON</button><button id="xcopy">複製 JSON</button><button id="xclr">清除紀錄</button>
+    </div>
+  </div>
+  <p class="small" id="xmsg">紀錄保存在這個瀏覽器中，可隨時匯出。</p>
+  <div class="scroll"><table class="stack"><thead><tr><th>時間</th><th>學號</th><th>概念</th><th>模式</th><th>追問</th><th>分數</th><th>評語</th></tr></thead><tbody id="rows"></tbody></table></div>
+</div></section>
+
+<section class="band" style="padding-top:0"><div class="wrap">
+<details><summary>教師用：標準答案、常見迷思與評分規準（AI 助教依此回應）</summary><div class="notes" id="notes"></div></details>
+<p class="small" style="margin-top:16px">研究版試用站。學生版將使用校內登入；審查者以試用碼進入，紀錄與學生資料分開保存。</p>
+</div></section>
+
+<script type="module">
+import {RUBRIC,C,MODES} from './concepts.js';
+import {API_BASE} from './config.js';
+{
+const MAXR=3, KEY='statTutorLog.v1', CKEY='statTutorCode';
+const $=id=>document.getElementById(id);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const stamp=()=>{const d=new Date(),p=n=>String(n).padStart(2,'0');return `${d.getFullYear()}-${p(d.getMonth()+1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`};
+
+let concept='p', mode='pre', S=null;
+
+function load(){try{return JSON.parse(localStorage.getItem(KEY)||'[]')}catch(e){return []}}
+function save(list){try{localStorage.setItem(KEY,JSON.stringify(list))}catch(e){$('xmsg').textContent='這個瀏覽器無法保存紀錄，請在離開前先匯出。'}}
+let records=load();
+
+function segs(){
+  $('cseg').innerHTML=Object.entries(C).map(([k,v])=>`<button data-c="${k}" aria-pressed="${k===concept}">${v.name}</button>`).join('');
+  $('mseg').innerHTML=Object.entries(MODES).map(([k,v])=>`<button data-m="${k}" aria-pressed="${k===mode}">${v}${k==='hw'?'（解讀 R 輸出）':''}</button>`).join('');
+}
+function showQ(){
+  const c=C[concept];
+  $('qbox').innerHTML=`<span class="tag">${MODES[mode]}｜${c.name}</span><p>${esc(mode==='pre'?c.pre:c.hw)}</p>${mode==='hw'?`<pre class="r">${esc(c.r)}</pre>`:''}`;
+}
+function notes(){
+  const rub=RUBRIC.map(r=>`<li><b>${r.s} ${r.l}</b>：${r.d}</li>`).join('');
+  $('notes').innerHTML=Object.values(C).map(c=>`<div><h3>${c.name}</h3><p><b>標準答案</b>：${esc(c.answer)}</p><p style="margin:0"><b>核心要素</b></p><ul>${c.keys.map(k=>`<li>${esc(k)}</li>`).join('')}</ul><p style="margin:0"><b>常見迷思</b></p><ul>${c.mis.map(m=>`<li>${m[0]}：${esc(m[1])}</li>`).join('')}</ul><p class="small">${esc(c.transfer)}</p></div>`).join('')+`<div><h3>評分規準（0–3）</h3><ul>${rub}</ul></div>`;
+  $('rub').innerHTML=RUBRIC.map(r=>`<div data-s="${r.s}"><b>${r.s} ${r.l}</b>${r.d}</div>`).join('');
+}
+function meter(n){[...$('meter').children].forEach((el,i)=>el.classList.toggle('on',i<n))}
+function bubble(role,text){
+  $('empty')?.remove();
+  const d=document.createElement('div');
+  d.className='msg '+(role==='student'?'s':role==='transfer'?'t':'b');
+  const w=document.createElement('span');w.className='who';
+  w.textContent=role==='student'?'你':role==='transfer'?'遷移題':'AI 助教';
+  d.append(w,document.createTextNode(text));
+  $('log').append(d);d.scrollIntoView({block:'nearest',behavior:'smooth'});
+}
+function busy(on,msg){$('send').disabled=on;$('ans').disabled=on;$('start').disabled=on;$('st').textContent=msg||''}
+
+async function api(path,extra){
+  if(!API_BASE) throw {code:'unavailable'};
+  const code=$('acode').value.trim();
+  if(!code) throw {code:'code'};
+  const r=await fetch(API_BASE+path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code,concept:S.concept,mode:S.mode,turns:S.turns.map(t=>({role:t.role,text:t.text})),...extra})});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok) throw {code:d.error||'upstream'};
+  try{localStorage.setItem(CKEY,code)}catch(e){}
+  return d;
+}
+const tutor=()=>api('/api/tutor',{rounds:S.rounds});
+const grade=()=>api('/api/grade',{});
+
+function start(){
+  S={id:'R'+Date.now().toString(36),student:$('sid').value.trim()||'未填',concept,conceptName:C[concept].name,mode,modeName:MODES[mode],started:stamp(),turns:[],rounds:0,phase:'explain',misSeen:new Set()};
+  $('log').innerHTML='';$('score').classList.remove('show');meter(0);
+  bubble('bot',mode==='pre'?C[concept].pre:C[concept].hw+'\n（R 輸出在左側）');
+  S.turns.push({role:'tutor',text:mode==='pre'?C[concept].pre:C[concept].hw,t:stamp()});
+  $('anslab').textContent='你的解釋';$('ans').value='';busy(false);$('ans').focus();
+}
+
+async function send(){
+  const txt=$('ans').value.trim();
+  if(!S||!txt){$('st').textContent='先寫下你的想法再送出。';return}
+  bubble('student',txt);S.turns.push({role:'student',text:txt,t:stamp()});$('ans').value='';
+  if(S.phase==='transfer'){S.transferAnswer=txt;return finish()}
+  busy(true,'助教思考中…');
+  try{
+    const r=await tutor();
+    S.rounds++;meter(S.rounds);
+    (r.misconceptions||[]).forEach(m=>S.misSeen.add(String(m)));
+    S.turns.push({role:'tutor',text:String(r.reply||''),t:stamp(),understanding:r.understanding,misconceptions:r.misconceptions||[]});
+    bubble('bot',String(r.reply||''));
+    if(r.done||S.rounds>=MAXR){
+      S.phase='transfer';
+      const tq=C[concept].transfer;
+      S.turns.push({role:'transfer',text:tq,t:stamp()});
+      bubble('transfer',(r.done?'很好。':'追問到此為止。')+'最後一題，請把剛剛的想法用在新情境：\n\n'+tq.replace(/^遷移題：/,''));
+      $('anslab').textContent='你對遷移題的回答';
+    }
+    busy(false);$('ans').focus();
+  }catch(e){fail(e)}
+}
+
+async function finish(){
+  busy(true,'評分中…');
+  try{
+    const g=await grade();
+    const sc=Math.max(0,Math.min(3,parseInt(g.score,10)||0));
+    S.score=sc;S.label=RUBRIC[sc].l;S.justification=String(g.justification||'');
+    S.misconceptions=[...new Set([...(g.misconceptions||[]).map(String),...S.misSeen])];
+    S.keyPoints=(g.key_points_met||[]).map(String);
+    S.ended=stamp();
+    const rec={...S};delete rec.misSeen;delete rec.phase;
+    records.unshift(rec);save(records);table();
+    if(API_BASE)fetch(API_BASE+'/api/log',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code:$('acode').value.trim(),record:rec})}).catch(()=>{});
+    $('snum').innerHTML=sc+'<small> / 3</small>';$('slvl').textContent=RUBRIC[sc].l;$('sjust').textContent=S.justification;
+    $('smis').innerHTML=S.misconceptions.map(m=>`<span>${esc(m)}</span>`).join('');
+    [...$('rub').children].forEach(el=>el.classList.toggle('on',+el.dataset.s===sc));
+    $('score').classList.add('show');$('score').scrollIntoView({behavior:'smooth',block:'nearest'});
+    S=null;busy(false,'本題完成，已記錄。');$('send').disabled=true;$('ans').disabled=true;
+  }catch(e){fail(e,true)}
+}
+
+function fail(e,grading){
+  const code=e&&e.code;
+  let m=code==='rate_limited'?'今天的試用次數已滿，請明天再試。':code==='code'?'試用碼不正確，請確認後再送出。':code==='unavailable'?'試用服務尚未啟用。':'AI 暫時沒有回應，請再送出一次。';
+  busy(false,m);$('st').classList.add('warn');setTimeout(()=>$('st').classList.remove('warn'),4000);
+  if(grading){$('ans').disabled=true;$('send').textContent='重新評分';$('send').onclick=()=>{$('send').textContent='送出';$('send').onclick=send;finish()}}
+  else if(S&&S.turns.length&&S.turns[S.turns.length-1].role==='student'){const last=S.turns.pop();$('ans').value=last.text;$('log').lastChild.remove()}
+}
+
+function table(){
+  $('rows').innerHTML=records.length?records.map(r=>`<tr><td class="n">${esc(r.ended||r.started)}</td><td>${esc(r.student)}</td><td>${esc(r.conceptName)}</td><td>${esc(r.modeName)}</td><td class="n">${esc(r.rounds)}</td><td class="n"><b>${esc(r.score)}</b> ${esc(r.label)}</td><td>${esc(r.justification)}</td></tr>`).join(''):`<tr><td colspan="7" class="small">尚無紀錄。</td></tr>`;
+}
+const csvCell=v=>'"'+String(v??'').replace(/"/g,'""')+'"';
+function toCSV(){
+  const head=['record_id','student_id','concept','mode','started_at','ended_at','followup_rounds','score','level','misconceptions','key_points_met','justification','transfer_answer','transcript'];
+  const lines=records.map(r=>[r.id,r.student,r.conceptName,r.modeName,r.started,r.ended,r.rounds,r.score,r.label,(r.misconceptions||[]).join(';'),(r.keyPoints||[]).join(';'),r.justification,r.transferAnswer,r.turns.map(t=>`[${t.t}] ${t.role}: ${t.text}`).join('\n')].map(csvCell).join(','));
+  return '﻿'+[head.join(','),...lines].join('\r\n');
+}
+function dl(ext){
+  if(!records.length){$('xmsg').textContent='還沒有紀錄可以匯出。';return}
+  const name=`stat-tutor-log-${stamp().slice(0,10)}.${ext}`;
+  const data=ext==='csv'?toCSV():JSON.stringify(records,null,2);
+  const url=URL.createObjectURL(new Blob([data],{type:ext==='csv'?'text/csv;charset=utf-8':'application/json'}));
+  const a=document.createElement('a');a.href=url;a.download=name;document.body.append(a);a.click();a.remove();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);$('xmsg').textContent='已匯出 '+name;
+}
+segs();showQ();notes();table();
+$('cseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;concept=b.dataset.c;segs();showQ()};
+$('mseg').onclick=e=>{const b=e.target.closest('button');if(!b)return;mode=b.dataset.m;segs();showQ()};
+$('start').onclick=start;
+$('send').onclick=send;
+$('ans').addEventListener('keydown',e=>{if(e.key==='Enter'&&(e.ctrlKey||e.metaKey))send()});
+$('xcsv').onclick=()=>dl('csv');
+$('xjson').onclick=()=>dl('json');
+$('xcopy').onclick=async()=>{try{await navigator.clipboard.writeText(JSON.stringify(records,null,2));$('xmsg').textContent='已複製 '+records.length+' 筆紀錄。'}catch(e){$('xmsg').textContent='無法複製。'}};
+let clrArm=false;
+$('xclr').onclick=()=>{if(!clrArm){clrArm=true;$('xclr').textContent='再按一次確認清除';setTimeout(()=>{clrArm=false;$('xclr').textContent='清除紀錄'},4000);return}records=[];save(records);table();clrArm=false;$('xclr').textContent='清除紀錄';$('xmsg').textContent='紀錄已清除。'};
+
+{
+  const q=new URLSearchParams(location.search).get('code');
+  let saved='';try{saved=localStorage.getItem(CKEY)||''}catch(e){}
+  $('acode').value=q||saved;
+  if(!API_BASE)$('st').textContent='試用服務尚未啟用。';
+}
+}
+</script>
+</body>
+</html>
