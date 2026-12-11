@@ -9,12 +9,12 @@ DAILY_LIMIT_PER_IP = "80"
 DAILY_LIMIT_TOTAL = "2000"
 
 # 建立後把 id 填進來：npx wrangler kv namespace create RL / LOGS
-# [[kv_namespaces]]
-# binding = "RL"
-# id = ""
-# [[kv_namespaces]]
-# binding = "LOGS"
-# id = ""
+[[kv_namespaces]]
+binding = "RL"
+id = "f39c7ffc26c54de9a8436000cdf96d97"
+[[kv_namespaces]]
+binding = "LOGS"
+id = "c8fcd7a4c5134f6da582956042b8cd41"
 
 # secrets（不要寫在這個檔案）：
 #   npx wrangler secret put ANTHROPIC_API_KEY
