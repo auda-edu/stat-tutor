@@ -200,9 +200,10 @@ jobs:
             while [ ! -e $D/lock/MAINTENANCE ] && [ ! -e $RUNNER_TEMP/hammer-stop ]; do sleep 0.05; done
             while [ ! -e $RUNNER_TEMP/hammer-stop ]; do
               pre=0; [ -e $D/lock/MAINTENANCE ] && pre=1
+              ph=$(sed -n 's/^phase=//p' $D/lock/MAINTENANCE 2>/dev/null || true)
               s=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "{\"login\":\"$L\",\"token\":\"$T\"}" http://127.0.0.1:18787/api/login || true)
               a=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"username":"teacher1","password":"ci-teacher-0123456789"}' http://127.0.0.1:18788/admin/api/login || true)
-              [ "$pre" = 1 ] && [ -e $D/lock/MAINTENANCE ] && echo "$s $a" >> $RUNNER_TEMP/hammer.txt
+              [ "$pre" = 1 ] && [ -e $D/lock/MAINTENANCE ] && echo "$s $a ${ph:-?}" >> $RUNNER_TEMP/hammer.txt
               sleep 0.1
             done
           ) &
@@ -213,10 +214,11 @@ jobs:
           cat $RUNNER_TEMP/switch3.txt
           grep -q "admin 寫入探測失敗" $RUNNER_TEMP/switch3.txt
           grep -q '"write_probe":"ok","uid":10001' $RUNNER_TEMP/switch3.txt   # student 探測先通過（服務確實已啟動）
-          echo "業務請求回應（學生 管理）："; sort $RUNNER_TEMP/hammer.txt | uniq -c
+          echo "業務請求回應（學生 管理 切換階段）："; sort $RUNNER_TEMP/hammer.txt | uniq -c
           test -s $RUNNER_TEMP/hammer.txt
-          if grep -vE '^(503|000) (503|000)$' $RUNNER_TEMP/hammer.txt; then echo "維護期間入口接受了請求"; exit 1; fi
-          grep -qE '^503 ' $RUNNER_TEMP/hammer.txt && grep -qE ' 503$' $RUNNER_TEMP/hammer.txt   # 兩個服務啟動中時確實回 503
+          if grep -vE '^(503|000) (503|000) ' $RUNNER_TEMP/hammer.txt; then echo "維護期間入口接受了請求"; exit 1; fi
+          # 切換後重新啟動的服務在驗證階段（health／write-probe）確實在線並回 503
+          grep -qE '^503 503 (health|write-probe)$' $RUNNER_TEMP/hammer.txt
           # 失敗後：維護鎖保留且已收回啟動許可、服務停止、入口關閉
           test -e $D/lock/MAINTENANCE && ! grep -q 'services=allowed' $D/lock/MAINTENANCE
           if curl -fsS -m 3 http://127.0.0.1:18787/api/health; then echo "失敗後入口應關閉"; exit 1; fi
