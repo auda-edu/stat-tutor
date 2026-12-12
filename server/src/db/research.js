@@ -1,6 +1,8 @@
 // research.db：研究資料庫（同意、代碼對照）。只有 admin（研究服務）可以開啟。
 // 學生服務的程式碼路徑不得匯入本檔：test/isolation.test.js 檢查匯入圖，這裡在執行期再擋一次。
-import { openDb } from './sqlite.js';
+import { openDb, applySchema } from './sqlite.js';
+
+export const RESEARCH_SCHEMA_VERSION = 2;
 
 export const RESEARCH_SCHEMA = `
 CREATE TABLE IF NOT EXISTS consent (
@@ -23,6 +25,6 @@ export function openResearchDb(file) {
     throw new Error('student service must not open research.db');
   }
   const db = openDb(file);
-  db.exec(RESEARCH_SCHEMA);
+  applySchema(db, 'research.db', RESEARCH_SCHEMA, RESEARCH_SCHEMA_VERSION);
   return db;
 }

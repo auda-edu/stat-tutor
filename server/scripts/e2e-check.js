@@ -25,6 +25,27 @@ function jar(base) {
 let step = 0;
 const check = (label, cond, detail = '') => { step++; assert.ok(cond, `${label} ${detail}`); console.log(`✔ ${String(step).padStart(2)} ${label}${detail ? '：' + detail : ''}`); };
 
+// --post-restore：還原後的煙霧測試。用另一個假學生做新登入與一輪新作答（student UID 寫 tutor.db），
+// 教職員新登入與匯入同意狀態（admin UID 寫 admin.db、research.db）。
+if (process.argv.includes('--post-restore')) {
+  try {
+    const [login, token] = roster[1];
+    const s = jar(STU);
+    check('還原後：新學生登入', (await s('POST', '/api/login', { login, token })).status === 200);
+    const v = (await s('POST', '/api/sessions', { concept: 'p', mode: 'pre' })).d.session;
+    const r = await s('POST', `/api/sessions/${v.session_id}/answer`, { request_id: crypto.randomUUID(), text: 'p 值是兩組沒差的機率', turn_version: v.turn_version });
+    check('還原後：新作答寫入成功', r.status === 200 && r.d.session.turn_version === 1 && r.d.session.rounds === 1, `status ${r.status}`);
+    const t = jar(ADM), ra = jar(ADM);
+    check('還原後：教師新登入', (await t('POST', '/admin/api/login', { username: tu, password: tp })).status === 200);
+    const pg = await t('GET', '/admin/api/progress');
+    check('還原後：還原前的完成資料仍在', pg.status === 200 && pg.d.items[0].completed_students >= 1);
+    check('還原後：研究助理登入並寫入研究庫', (await ra('POST', '/admin/api/login', { username: ru, password: rp })).status === 200
+      && (await ra('POST', '/admin/api/consent', { records: [{ student_number: 'FAKE045', status: 'withdrawn' }] })).status === 200);
+    console.log(`還原後檢查通過（${step} 項）`);
+    process.exit(0);
+  } catch (e) { console.error(`✖ 還原後檢查失敗：${e.message}`); process.exit(1); }
+}
+
 try {
   const [login, token] = roster[0];
   const s = jar(STU);

@@ -8,7 +8,8 @@
 //   3. 短交易：核對 attempt 仍是該 request 的目前 attempt、未過期、session 版本未變；
 //      全部成立才寫入有效回合並把版本 +1。不成立的結果一律丟棄（api_calls 照記，status = discarded）。
 //
-// 單實例前提：原型只允許一個 student-api 實例（見 lease.js）。啟動復原只在取得租約後執行。
+// 單實例：原型只允許一個 student-api 實例。startup() 在同一交易內取得租約並做啟動清理；
+// 之後每次預留與提交的交易都核對租約仍屬於本實例（instanceId），被接手的舊實例無法寫入。
 //
 // 狀態：explain（解釋＋最多 3 次追問）→ transfer（遷移題）→ done（已評分）
 import { redact } from './redact.js';
@@ -16,6 +17,9 @@ import { tutorPrompt, gradePrompt, parseJsonReply, validateTutorReply, validateG
 import { publicConcept, questionText, rubricLabels } from './content.js';
 import { tx, uuid, iso, sha256 } from './util.js';
 import { opsLog } from './log.js';
+import { acquireLease, ownsLease } from './lease.js';
+
+export const LEASE_NAME = 'student-api';
 
 export const MAX_ANSWER_CHARS = 1500;
 const REQ_ID = /^[A-Za-z0-9-]{8,64}$/;
@@ -25,21 +29,30 @@ export class HttpError extends Error {
 }
 
 export class TutorEngine {
-  constructor({ db, content, model, cfg, offered }) {
+  constructor({ db, content, model, cfg, offered, instanceId = null }) {
     this.db = db; this.content = content; this.model = model; this.cfg = cfg;
+    this.instanceId = instanceId;   // 有值時，交易內核對租約
     this.offered = offered || [{ concept: 'p', mode: 'pre' }];
   }
 
-  // 啟動復原：只在取得單實例租約後呼叫。殘留的 pending 都屬於已停止的舊實例，標成 expired 讓學生可重送。
-  recoverOnStartup() {
-    const now = Date.now();
-    return tx(this.db, () => {
-      this.db.prepare("UPDATE attempts SET status = 'expired', error = 'restart', finished_at = ? WHERE status = 'pending'").run(now);
-      const r = this.db.prepare("UPDATE requests SET status = 'expired', error = 'restart', completed_at = ? WHERE status = 'pending'").run(now);
-      if (r.changes) opsLog({ evt: 'recover', count: Number(r.changes) });
-      return Number(r.changes);
-    });
+  // 啟動：同一交易內取得租約並清理殘留 pending（都屬於已停止的舊實例，標成 expired 讓學生可重送）
+  startup({ leaseMs = 30000, instanceId, now } = {}) {
+    let recovered = 0;
+    this.instanceId = acquireLease(this.db, LEASE_NAME, { leaseMs, instanceId, now, onAcquired: () => { recovered = this.recoverPending(); } });
+    if (recovered) opsLog({ evt: 'recover', count: recovered });
+    return { instanceId: this.instanceId, recovered };
   }
+
+  recoverPending() {
+    const now = Date.now();
+    this.db.prepare("UPDATE attempts SET status = 'expired', error = 'restart', finished_at = ? WHERE status = 'pending'").run(now);
+    return Number(this.db.prepare("UPDATE requests SET status = 'expired', error = 'restart', completed_at = ? WHERE status = 'pending'").run(now).changes);
+  }
+
+  // 測試用：不取租約，直接清理（等同舊版 recoverOnStartup）
+  recoverOnStartup() { return tx(this.db, () => this.recoverPending()); }
+
+  leaseOk() { return !this.instanceId || ownsLease(this.db, LEASE_NAME, this.instanceId); }
 
   offeredList() {
     return this.offered.filter(o => this.content.C[o.concept] && this.content.MODES[o.mode])
@@ -127,6 +140,7 @@ export class TutorEngine {
 
     // ── 1. 短交易：預留 ──
     const reserved = tx(this.db, () => {
+      if (!this.leaseOk()) throw new HttpError(503, 'lease_lost');
       const s = this.getOwnedSession(sessionId, studentId);
       const ex = this.db.prepare('SELECT * FROM requests WHERE request_id = ?').get(requestId);
       if (ex) {
@@ -191,7 +205,8 @@ export class TutorEngine {
       const req = this.db.prepare('SELECT status, current_attempt_id FROM requests WHERE request_id = ?').get(requestId);
       const cur = this.db.prepare('SELECT turn_version, rounds, state FROM sessions WHERE session_id = ?').get(s.session_id);
       let verdict = 'ok';
-      if (!att || att.status !== 'pending' || !req || req.status !== 'pending' || req.current_attempt_id !== attemptId) verdict = 'superseded';
+      if (!this.leaseOk()) verdict = 'lease_lost';
+      else if (!att || att.status !== 'pending' || !req || req.status !== 'pending' || req.current_attempt_id !== attemptId) verdict = 'superseded';
       else if (now > att.expires_at) verdict = 'attempt_expired';
       else if (cur.turn_version !== att.expected_version) verdict = 'version_conflict';
 
@@ -206,6 +221,7 @@ export class TutorEngine {
       opsLog({ evt: 'model', kind, model: result?.model || this.model.name, ms, status: verdict === 'ok' ? (err || 'ok') : 'discarded',
         input_tokens: known ? usage.input_tokens : null, output_tokens: known ? usage.output_tokens : null });
 
+      if (verdict === 'lease_lost') return { status: 503, body: { error: 'lease_lost', retry: true, request_id: requestId } };
       if (verdict === 'superseded') {
         if (att && att.status === 'pending') this.db.prepare("UPDATE attempts SET status = 'discarded', error = 'superseded', finished_at = ? WHERE attempt_id = ?").run(now, attemptId);
         return { status: 409, body: { error: 'superseded', request_id: requestId } };

@@ -134,6 +134,7 @@ services:
       ADMIN_DB_PATH: /data/admin/admin.db
       BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
       DATA_CLASSIFICATION: ${DATA_CLASSIFICATION:-real}
+      RESTORE_GID: ${SHARED_GID:-10000}
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research

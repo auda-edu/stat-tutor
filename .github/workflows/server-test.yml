@@ -62,16 +62,14 @@ jobs:
         working-directory: deploy
         run: docker compose $CF build
 
-      - name: 啟動並等待健康檢查
+      - name: 啟動並等待健康檢查（逾時明確判失敗）
         working-directory: deploy
         run: |
           set -eu
           docker compose $CF up -d
-          for i in $(seq 1 60); do
-            if curl -fsS http://127.0.0.1:18787/api/health && curl -fsS http://127.0.0.1:18788/admin/api/health; then echo; break; fi
-            sleep 1
-          done
-          curl -fsS http://127.0.0.1:18787/api/health
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
           docker compose $CF logs student-api admin | grep sqlite_version
 
       - name: 容器隔離檢查
@@ -98,26 +96,56 @@ jobs:
           cd ../server
           E2E_TEACHER=teacher1:ci-teacher-0123456789 E2E_RA=ra1:ci-ra-0123456789 node scripts/e2e-check.js --roster $D/roster --student http://127.0.0.1:18787 --admin http://127.0.0.1:18788
 
-      - name: 備份、拒絕明文正式備份、停服務還原、重啟
+      - name: 備份、拒絕明文正式備份
         working-directory: deploy
         run: |
           set -eu
           docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=synthetic backup
           if docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=real -e BACKUP_PASSPHRASE= backup; then echo "應拒絕明文正式備份"; exit 1; fi
           SNAP=$(sudo ls $D/backups | grep snapshot- | head -1)
+          echo "SNAP=$SNAP" >> "$GITHUB_ENV"
           sudo cat $D/backups/$SNAP/manifest.json
-          # 服務還在跑時，還原必須拒絕
-          if docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force; then echo "服務執行中不應還原"; exit 1; fi
-          docker compose $CF stop student-api admin
-          docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force
-          docker compose $CF start student-api admin
-          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18787/api/health && break; sleep 1; done
-          node -e "
-            const b='http://127.0.0.1:18788';
-            (async()=>{const r=await fetch(b+'/admin/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'teacher1',password:'ci-teacher-0123456789'})});
-            if(r.status!==200)throw new Error('login '+r.status);const ck=r.headers.get('set-cookie').split(';')[0];
-            const p=await (await fetch(b+'/admin/api/progress',{headers:{cookie:ck}})).json();console.log(JSON.stringify(p));
-            if(p.items[0].completed_students<1)throw new Error('還原後資料不見了');})().catch(e=>{console.error(e.message);process.exit(1)})"
+
+      - name: 停機判斷：任一服務在跑都拒絕還原
+        working-directory: deploy
+        run: |
+          set -eu
+          R="docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force"
+          if $R; then echo "兩個服務都在跑時不應還原"; exit 1; fi
+          docker compose $CF stop student-api
+          if $R; then echo "只有 admin 在跑時不應還原"; exit 1; fi
+          test ! -e $D/data/tutor/MAINTENANCE   # 拒絕後維護鎖已解除
+          docker compose $CF stop admin
+
+      - name: 維護期間服務拒絕啟動
+        working-directory: deploy
+        run: |
+          set -eu
+          sudo install -o 10002 -g 10000 -m 660 /dev/null $D/data/tutor/MAINTENANCE
+          docker compose $CF up -d --no-recreate student-api
+          sleep 5
+          docker compose $CF logs student-api | grep '"error":"maintenance"'
+          if curl -fsS http://127.0.0.1:18787/api/health; then echo "維護期間不應啟動"; exit 1; fi
+          docker compose $CF stop student-api
+          sudo rm $D/data/tutor/MAINTENANCE
+
+      - name: 停機還原（umask 022）、檢查權限、重啟後兩種 UID 新寫入
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF --profile tools run --rm -T backup sh -c "umask 022 && exec node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force"
+          sudo stat -c '%n %u:%g %a' $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db
+          for f in $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db; do
+            test "$(sudo stat -c '%g %a' $f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }
+          done
+          test ! -e $D/data/tutor/MAINTENANCE
+          docker compose $CF up -d
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+          cd ../server
+          E2E_TEACHER=teacher1:ci-teacher-0123456789 E2E_RA=ra1:ci-ra-0123456789 node scripts/e2e-check.js --post-restore --roster $D/roster --student http://127.0.0.1:18787 --admin http://127.0.0.1:18788
+          sudo ls -la $D/data/tutor
 
       - name: 日誌不含作答原文或帳密
         working-directory: deploy

@@ -1,5 +1,6 @@
 // student-api 進入點。設定裡沒有 research.db／admin.db 路徑。
-// 原型只允許單一實例：先取得 tutor.db 內的租約，才做啟動復原；另一個實例仍有心跳時拒絕啟動。
+// 原型只允許單一實例（受控的單一容器）：同一交易內取得 tutor.db 租約並做啟動清理；另一個實例仍有心跳時拒絕啟動。
+// 維護中（還原期間）拒絕啟動：取得租約前後各檢查一次維護鎖。
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -9,16 +10,22 @@ import { sqliteVersion } from '../db/sqlite.js';
 import { loadContent, parseOffered } from '../core/content.js';
 import { createModel } from '../core/model.js';
 import { createAuthProvider } from '../core/auth.js';
-import { acquireLease, heartbeat, releaseLease } from '../core/lease.js';
+import { startHeartbeat, releaseLease } from '../core/lease.js';
+import { assertNotInMaintenance } from '../core/maintenance.js';
+import { LEASE_NAME } from '../core/engine.js';
 import { opsLog } from '../core/log.js';
 import { createStudentApp } from './app.js';
 
 process.env.STAT_TUTOR_SERVICE = 'student';
 // 新建檔案（含 -wal、-shm）讓同群組可讀寫：student-api 與 admin 不同 UID、共用一個群組存取 tutor.db
 process.umask(0o007);
+const fail = (error, detail) => { opsLog({ evt: 'start', service: 'student', error }); if (detail) console.error(detail); process.exit(1); };
+
 const cfg = loadStudentConfig();
 requirePepper(cfg);
-const db = openTutorDb(cfg.tutorDbPath);
+try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { fail('maintenance', e.message); }
+let db;
+try { db = openTutorDb(cfg.tutorDbPath); } catch (e) { fail('schema', e.message); }
 const content = await loadContent(cfg.contentDir);
 const model = createModel(cfg);
 const { app, engine } = createStudentApp({
@@ -28,16 +35,14 @@ const { app, engine } = createStudentApp({
   staticRoot: path.relative(process.cwd(), path.join(path.dirname(fileURLToPath(import.meta.url)), '../../public')),
 });
 
-const LEASE = 'student-api';
 let instanceId;
-try { instanceId = acquireLease(db, LEASE, { leaseMs: cfg.leaseMs }); }
-catch (e) { opsLog({ evt: 'start', service: 'student', error: 'lease_held' }); process.exit(1); }
-engine.recoverOnStartup();
-const hb = setInterval(() => {
-  try { heartbeat(db, LEASE, instanceId); }
-  catch { opsLog({ evt: 'lease', service: 'student', error: 'lease_lost' }); process.exit(1); }
-}, Math.max(1000, Math.floor(cfg.leaseMs / 3)));
-const stop = () => { clearInterval(hb); try { releaseLease(db, LEASE, instanceId); } catch {} process.exit(0); };
+try { ({ instanceId } = engine.startup({ leaseMs: cfg.leaseMs })); } catch (e) { fail('lease_held', e.message); }
+try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { releaseLease(db, LEASE_NAME, instanceId); fail('maintenance', e.message); }
+const hb = startHeartbeat(db, LEASE_NAME, instanceId, cfg.leaseMs, {
+  onLost: () => { opsLog({ evt: 'lease', service: 'student', error: 'lease_lost' }); process.exit(1); },
+  onBusy: () => opsLog({ evt: 'lease', service: 'student', error: 'heartbeat_busy' }),
+});
+const stop = () => { clearInterval(hb); try { releaseLease(db, LEASE_NAME, instanceId); } catch {} process.exit(0); };
 process.on('SIGTERM', stop);
 process.on('SIGINT', stop);
 

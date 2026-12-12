@@ -4,7 +4,12 @@ import assert from 'node:assert/strict';
 import { studentEnv, rid, Tab, client, makeStudentApp } from './helpers.js';
 import { openTutorDb } from '../src/db/tutor.js';
 import { FakeModel } from '../src/core/model.js';
-import { acquireLease, LeaseHeldError, releaseLease } from '../src/core/lease.js';
+import { acquireLease, LeaseHeldError, LeaseLostError, releaseLease, heartbeat } from '../src/core/lease.js';
+import { TutorEngine } from '../src/core/engine.js';
+import { SchemaMismatchError } from '../src/db/sqlite.js';
+import { DatabaseSync } from 'node:sqlite';
+import path from 'node:path';
+import { tmpDir } from './helpers.js';
 
 const VAGUE = 'p 值就是兩組沒有差異的機率。';
 const GOOD = '在虛無假設為真的前提下，因抽樣變異得到一樣極端或更極端資料的機率。';
@@ -210,4 +215,60 @@ test('重啟復原：殘留的 pending 標成 expired，學生可重送同一 re
   assert.equal(ok.status, 200);
   env.model.release();   // 舊的那一筆回來 → superseded
   assert.equal(assertSingleTrack(env.db, tab.view.session_id), 1);
+});
+
+test('租約世代：處理中被新實例接手租約，舊實例的預留與提交都被拒', async () => {
+  const env = await studentEnv({}, { gated: true });
+  const { instanceId } = env.engine.startup({ leaseMs: 30000 });
+  const tab = await Tab.open(env);
+  const p = tab.answer(VAGUE);
+  await env.model.waitForCalls(1);
+  // 另一個實例在舊租約過期後接手（同一交易內清理 pending）
+  const other = acquireLease(env.db, 'student-api', { leaseMs: 30000, now: Date.now() + 60000 });
+  assert.notEqual(other, instanceId);
+  env.model.release();
+  const r = await p;
+  assert.equal(r.status, 503);
+  assert.equal(r.json.error, 'lease_lost');
+  assert.equal(assertSingleTrack(env.db, tab.view.session_id), 0);
+  env.model.gated = false;
+  const again = await tab.answer(VAGUE, { version: 0 });
+  assert.equal(again.status, 503);
+  assert.equal(again.json.error, 'lease_lost');
+});
+
+test('取得租約與啟動清理是同一交易：租約被占用時不清理別人的 pending', async () => {
+  const env = await studentEnv({}, { gated: true });
+  env.engine.startup({ leaseMs: 30000 });
+  const tab = await Tab.open(env);
+  tab.answer(VAGUE).catch(() => {});
+  await env.model.waitForCalls(1);
+  const second = new TutorEngine({ db: env.db, content: env.content, model: env.model, cfg: env.cfg });
+  assert.throws(() => second.startup({ leaseMs: 30000 }), LeaseHeldError);
+  assert.equal(env.db.prepare("SELECT COUNT(*) n FROM requests WHERE status = 'pending'").get().n, 1);
+  env.model.release();
+});
+
+test('心跳遇到寫入競爭（SQLITE_BUSY）只回報 busy，不當成失去租約', async () => {
+  const env = await studentEnv();
+  const { instanceId } = env.engine.startup({ leaseMs: 30000 });
+  const hbDb = openTutorDb(env.cfg.tutorDbPath);
+  hbDb.exec('PRAGMA busy_timeout = 0');
+  const holder = openTutorDb(env.cfg.tutorDbPath);
+  holder.exec('BEGIN IMMEDIATE');
+  assert.equal(heartbeat(hbDb, 'student-api', instanceId), 'busy');
+  holder.exec('ROLLBACK');
+  assert.equal(heartbeat(hbDb, 'student-api', instanceId), 'ok');
+  acquireLease(env.db, 'student-api', { now: Date.now() + 60000 });
+  assert.throws(() => heartbeat(hbDb, 'student-api', instanceId), LeaseLostError);
+  hbDb.close(); holder.close();
+});
+
+test('舊版原型（7e3537d）建立的資料庫：啟動時明確報錯，不沿用', () => {
+  const dir = tmpDir();
+  const file = path.join(dir, 'tutor.db');
+  const old = new DatabaseSync(file);
+  old.exec("CREATE TABLE sessions (session_id TEXT PRIMARY KEY, state TEXT); CREATE TABLE auth_sessions (token_hash TEXT)");
+  old.close();
+  assert.throws(() => openTutorDb(file), e => e instanceof SchemaMismatchError && /新的資料卷/.test(e.message));
 });

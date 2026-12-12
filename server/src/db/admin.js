@@ -1,6 +1,8 @@
 // admin.db：只有 admin 服務可寫。教職員帳號、教職員 session、解鎖事件、管理與研究稽核。
 // 解鎖事件與它的稽核在同一個資料庫，才能在同一交易內寫入。學生服務不得匯入本檔。
-import { openDb } from './sqlite.js';
+import { openDb, applySchema } from './sqlite.js';
+
+export const ADMIN_SCHEMA_VERSION = 1;
 import { tx } from '../core/util.js';
 
 export const ADMIN_SCHEMA = `
@@ -26,6 +28,12 @@ CREATE TABLE IF NOT EXISTS unlock_events (
   evidence TEXT NOT NULL,
   at TEXT NOT NULL
 );
+-- admin 服務的單實例租約（還原前確認 admin 已停止）
+CREATE TABLE IF NOT EXISTS instance_lease (
+  name TEXT PRIMARY KEY,
+  instance_id TEXT NOT NULL,
+  heartbeat_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor TEXT NOT NULL,
@@ -38,7 +46,7 @@ CREATE TABLE IF NOT EXISTS audit_log (
 export function openAdminDb(file) {
   if (process.env.STAT_TUTOR_SERVICE === 'student') throw new Error('student service must not open admin.db');
   const db = openDb(file);
-  db.exec(ADMIN_SCHEMA);
+  applySchema(db, 'admin.db', ADMIN_SCHEMA, ADMIN_SCHEMA_VERSION);
   return db;
 }
 

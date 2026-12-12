@@ -1,6 +1,8 @@
 // tutor.db：學生身分與作答。以內部 student_id 關聯，不存學號（規格 §6）。
 // 教職員帳號、教職員 session、解鎖事件與管理稽核都不在這裡（見 db/admin.js）。
-import { openDb } from './sqlite.js';
+import { openDb, applySchema } from './sqlite.js';
+
+export const TUTOR_SCHEMA_VERSION = 2;
 
 export const TUTOR_SCHEMA = `
 CREATE TABLE IF NOT EXISTS students (
@@ -125,6 +127,6 @@ CREATE TABLE IF NOT EXISTS instance_lease (
 
 export function openTutorDb(file) {
   const db = openDb(file);
-  db.exec(TUTOR_SCHEMA);
+  applySchema(db, 'tutor.db', TUTOR_SCHEMA, TUTOR_SCHEMA_VERSION);
   return db;
 }

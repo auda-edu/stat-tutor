@@ -12,5 +12,6 @@ export function loadAdminConfig() {
     host: env('ADMIN_BIND', '127.0.0.1'),
     port: int('ADMIN_PORT', 8788),
     researchEnabled: bool('RESEARCH_ENABLED', false),
+    leaseMs: int('LEASE_MS', 30000),
   });
 }

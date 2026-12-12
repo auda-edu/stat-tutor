@@ -6,14 +6,24 @@
 //
 // manifest 必須恰好包含一組完整檔案（EXPECTED_DBS 每個一次，不多不少）。
 //
-// 還原：預檢全部目標 → 全部解密／解壓到暫存檔並 integrity_check → 依序切換（研究 → 管理 → 學生），
-// 每個目標的原檔（含 -wal、-shm）先改名保留；任何一步失敗就把已切換的全部換回原狀。
-// 服務必須維持停止（student-api 租約仍新鮮時拒絕還原）。
+// 還原（restore）：
+//   1. 預檢：manifest、目標資料夾可寫、目標已存在時需要 force
+//   2. 建立維護鎖（tutor 資料夾的 MAINTENANCE；兩個服務啟動時都會拒絕）
+//   3. 確認 student-api 與 admin 都已停止（讀兩個資料庫的租約；狀態未知或讀取出錯一律停止操作）
+//   4. 解密、解壓到各目標資料夾內的新目錄 restore-staging-<時間>/，integrity_check、必要資料表、結構版本；
+//      明確設定 mode 0660 與 GID（不依賴 umask）
+//   5. 切換前再確認一次兩個服務都停止
+//   6. 依序（研究 → 管理 → 學生）切換：原檔（主檔、-wal、-shm）逐一搬到 pre-restore-<時間>/，再把新檔放上；
+//      每一步都寫進維護鎖的 journal
+//   7. 任何一步失敗：依 journal 反向復原——只把本次放上的新檔移回暫存目錄、只把已移出的原檔搬回，
+//      絕不刪除沒動過的原檔。確實復原後才回報「已恢復原狀」並解除維護鎖；
+//      復原本身失敗時保留維護鎖（服務維持無法啟動），錯誤訊息列出所有檔案的位置。
 import fs from 'node:fs';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { DatabaseSync, backup } from 'node:sqlite';
+import { beginMaintenance, writeMaintenance, endMaintenance } from './maintenance.js';
 
 const MAGIC = Buffer.from('STB1');
 export const EXPECTED_DBS = ['tutor', 'research', 'admin'];
@@ -21,7 +31,14 @@ export const RESTORE_ORDER = ['research', 'admin', 'tutor'];
 export const REQUIRED_TABLES = { tutor: ['sessions', 'turns'], research: ['consent', 'codes'], admin: ['staff', 'unlock_events', 'audit_log'] };
 export const SYNTHETIC_ONLY_NOTE = '未加密：僅限合成資料';
 
+export const EXPECTED_SCHEMA = { tutor: 2, research: 2, admin: 1 };
+export const LEASES = { tutor: 'student-api', admin: 'admin' };
+export const RESTORED_MODE = 0o660;
+
 export class BackupPolicyError extends Error {}
+export class ServiceStateError extends Error {}
+export class RestoreError extends Error {}
+export class RestoreRollbackError extends Error {}
 
 function encrypt(buf, passphrase) {
   const salt = crypto.randomBytes(16), iv = crypto.randomBytes(12);
@@ -49,7 +66,7 @@ export function checkPolicy({ passphrase, dataClass }) {
 }
 
 // dbs: { tutor, research, admin }（路徑）
-export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, dataClass = 'real' } = {}) {
+export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, dataClass = 'real', busyTimeoutMs = 10000 } = {}) {
   checkPolicy({ passphrase, dataClass });
   const names = Object.keys(dbs).sort();
   if (names.join() !== [...EXPECTED_DBS].sort().join()) throw new Error(`快照必須恰好包含 ${EXPECTED_DBS.join('、')}`);
@@ -57,14 +74,17 @@ export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, d
   const dir = path.join(outRoot, `snapshot-${stamp()}`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
 
-  // 1. 全部上寫入鎖
+  // 1. 全部上寫入鎖（拿不到鎖時等待最多 busyTimeoutMs，仍忙碌就放棄並放掉已拿到的鎖）
   const locks = [];
+  let lockT0 = 0;
   try {
     for (const n of EXPECTED_DBS) {
       const l = new DatabaseSync(dbs[n]);
-      l.exec('PRAGMA busy_timeout = 10000');
-      l.exec('BEGIN IMMEDIATE');
+      l.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+      try { l.exec('BEGIN IMMEDIATE'); }
+      catch (e) { l.close(); throw new Error(`${n} 資料庫忙碌，無法取得寫入鎖（${e.message}）`); }
       locks.push(l);
+      if (!lockT0) lockT0 = Date.now();
     }
     const lockedAt = new Date().toISOString();
     // 2. 在鎖住期間逐一 online backup 到暫存檔
@@ -77,8 +97,9 @@ export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, d
       await backup(src, tmps[n]);
       src.close();
     }
-    // 3. 放鎖（沒有任何寫入，ROLLBACK 即可）
+    // 3. 放鎖（沒有任何寫入，ROLLBACK 即可）；記錄持鎖時間
     for (const l of locks.splice(0)) { l.exec('ROLLBACK'); l.close(); }
+    const lockHeldMs = Date.now() - lockT0;
     // 4. 壓縮、加密、寫 manifest
     const files = [];
     for (const n of EXPECTED_DBS) {
@@ -90,7 +111,7 @@ export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, d
       files.push({ db: n, file, sha256: sha(buf), bytes: buf.length });
     }
     const manifest = {
-      format: 2, created_at: new Date().toISOString(), consistent_at: lockedAt, sqlite_version,
+      format: 2, created_at: new Date().toISOString(), consistent_at: lockedAt, lock_held_ms: lockHeldMs, sqlite_version,
       encrypted: !!passphrase, data_class: passphrase ? dataClass : 'synthetic',
       ...(passphrase ? {} : { note: SYNTHETIC_ONLY_NOTE }),
       restore_order: RESTORE_ORDER, files,
@@ -132,31 +153,70 @@ export function readManifest(snapshotDir) {
 
 const SIDE = ['', '-wal', '-shm'];
 
-// targets: { tutor, research, admin }；opts.isServiceRunning() 回傳 true 時拒絕
-// opts._hooks（只供測試）：{ beforeSwitch(name) }
-export function restore(snapshotDir, targets, { passphrase = '', force = false, isServiceRunning = () => false, _hooks = {} } = {}) {
-  // ── 預檢 ──
+// 讀一個資料庫的租約狀態：'stopped' | 'running'；讀不到就丟 ServiceStateError（狀態未知 → 停止操作）
+export function serviceState(file, leaseName, leaseMs) {
+  if (!fs.existsSync(file)) return 'stopped';   // 尚未建立：服務從未在這個資料卷上執行
+  let db;
+  try {
+    db = new DatabaseSync(file, { readOnly: true });
+    const r = db.prepare('SELECT heartbeat_at FROM instance_lease WHERE name = ?').get(leaseName);
+    return r && Date.now() - r.heartbeat_at < leaseMs ? 'running' : 'stopped';
+  } catch (e) {
+    throw new ServiceStateError(`無法判斷 ${leaseName} 是否停止（${path.basename(file)}：${e.message}），停止還原`);
+  } finally { try { db?.close(); } catch {} }
+}
+
+export function assertServicesStopped(targets, leaseMs) {
+  for (const [db, lease] of Object.entries(LEASES)) {
+    if (serviceState(targets[db], lease, leaseMs) !== 'stopped') {
+      throw new ServiceStateError(`${lease} 仍在執行（租約有效），請先停止 student-api 與 admin`);
+    }
+  }
+}
+
+function setOwnership(file, gid) {
+  fs.chmodSync(file, RESTORED_MODE);
+  if (gid != null && process.platform !== 'win32') fs.chownSync(file, -1, gid);
+}
+
+// targets: { tutor, research, admin }
+// opts.gid：還原檔的群組（部署時為 SHARED_GID）；opts._hooks（只供測試）：beforeMove(path)、beforePlace(name)、beforeSwitch(name)
+export function restore(snapshotDir, targets, { passphrase = '', force = false, leaseMs = 30000, gid = null, _hooks = {} } = {}) {
+  // ── 1. 預檢 ──
   const manifest = readManifest(snapshotDir);
   if (manifest.encrypted && !passphrase) throw new Error('這份備份有加密，需要 BACKUP_PASSPHRASE');
   for (const n of EXPECTED_DBS) if (!targets[n]) throw new Error(`缺少還原目標：${n}`);
-  if (isServiceRunning()) throw new Error('student-api 仍在執行（租約有效），請先停止服務');
   for (const n of EXPECTED_DBS) {
     const dir = path.dirname(targets[n]);
     fs.mkdirSync(dir, { recursive: true });
     fs.accessSync(dir, fs.constants.W_OK);
     if (fs.existsSync(targets[n]) && !force) throw new Error(`${targets[n]} 已存在；確認服務已停止後加 --force`);
   }
-  // ── 暫存與驗證（全部通過才動任何正式檔）──
-  const staged = {};
-  const cleanupStaged = () => { for (const t of Object.values(staged)) fs.rmSync(t, { force: true }); };
+  const ts = stamp();
+  const stagingDir = n => path.join(path.dirname(targets[n]), `restore-staging-${ts}`);
+  const asideDir = n => path.join(path.dirname(targets[n]), `pre-restore-${ts}`);
+
+  // ── 2. 維護鎖 ──
+  const lock = beginMaintenance(targets.tutor, { snapshot: path.basename(snapshotDir), targets });
+  const state = { snapshot: path.basename(snapshotDir), targets, started_at: new Date().toISOString(), status: 'checking', journal: [] };
+  const save = () => writeMaintenance(lock, state);
+  const cleanupStaging = () => { for (const n of EXPECTED_DBS) fs.rmSync(stagingDir(n), { recursive: true, force: true }); };
   try {
+    save();
+    // ── 3. 兩個服務都必須停止 ──
+    assertServicesStopped(targets, leaseMs);
+
+    // ── 4. 暫存到新目錄並驗證 ──
+    state.status = 'staging'; save();
+    const staged = {};
     for (const f of manifest.files) {
       const buf = fs.readFileSync(path.join(snapshotDir, f.file));
       if (sha(buf) !== f.sha256) throw new Error(`${f.file} 校驗碼不符`);
       const raw = zlib.gunzipSync(manifest.encrypted ? decrypt(buf, passphrase) : buf);
-      const tmp = `${targets[f.db]}.restore-tmp`;
-      // 0660：tutor 資料夾由 student-api 與 admin 共用群組；研究與管理資料夾本身是 700，檔案權限不會放寬存取
-      fs.writeFileSync(tmp, raw, { mode: 0o660 });
+      fs.mkdirSync(stagingDir(f.db), { recursive: true });
+      const tmp = path.join(stagingDir(f.db), path.basename(targets[f.db]));
+      fs.writeFileSync(tmp, raw);
+      setOwnership(tmp, gid);
       staged[f.db] = tmp;
       const chk = new DatabaseSync(tmp, { readOnly: true });
       try {
@@ -164,38 +224,75 @@ export function restore(snapshotDir, targets, { passphrase = '', force = false, 
         if (ok !== 'ok') throw new Error(`${f.db} integrity_check 失敗`);
         const have = new Set(chk.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map(r => r.name));
         for (const t of REQUIRED_TABLES[f.db]) if (!have.has(t)) throw new Error(`${f.db} 缺少資料表 ${t}`);
+        const v = chk.prepare('PRAGMA user_version').get().user_version;
+        if (v !== EXPECTED_SCHEMA[f.db]) throw new Error(`${f.db} 結構版本 ${v}，需要 ${EXPECTED_SCHEMA[f.db]}`);
       } finally { chk.close(); }
     }
-  } catch (e) { cleanupStaged(); throw e; }
 
-  // ── 可回滾的切換 ──
-  const ts = stamp();
-  const journal = [];   // { name, moved: [[from, to]], placed }
-  try {
-    for (const name of RESTORE_ORDER) {
-      if (_hooks.beforeSwitch) _hooks.beforeSwitch(name);
-      const target = targets[name];
-      const entry = { name, moved: [], placed: false };
-      journal.push(entry);
-      for (const ext of SIDE) {
-        if (fs.existsSync(target + ext)) {
-          const aside = `${target}.pre-restore-${ts}${ext}`;
-          fs.renameSync(target + ext, aside);
-          entry.moved.push([target + ext, aside]);
+    // ── 5. 切換前再確認一次 ──
+    assertServicesStopped(targets, leaseMs);
+
+    // ── 6. 切換 ──
+    state.status = 'switching'; save();
+    try {
+      for (const name of RESTORE_ORDER) {
+        if (_hooks.beforeSwitch) _hooks.beforeSwitch(name);
+        const target = targets[name];
+        for (const ext of SIDE) {
+          const from = target + ext;
+          if (!fs.existsSync(from)) continue;
+          if (_hooks.beforeMove) _hooks.beforeMove(from);
+          fs.mkdirSync(asideDir(name), { recursive: true });
+          const to = path.join(asideDir(name), path.basename(from));
+          fs.renameSync(from, to);
+          state.journal.push({ op: 'moved', from, to }); save();
         }
+        if (_hooks.beforePlace) _hooks.beforePlace(name);
+        fs.renameSync(staged[name], target);
+        state.journal.push({ op: 'placed', path: target, staged: staged[name] }); save();
       }
-      fs.renameSync(staged[name], target);
-      entry.placed = true;
+    } catch (e) {
+      rollback(state, save, e);   // 成功復原才會回到這裡
+      cleanupStaging();
+      for (const n of EXPECTED_DBS) { try { fs.rmdirSync(asideDir(n)); } catch {} }
+      endMaintenance(lock);
+      throw new RestoreError(`還原失敗，已恢復原狀：${e.message}`);
     }
+    state.status = 'done'; save();
+    cleanupStaging();
+    endMaintenance(lock);
+    return { restored: RESTORE_ORDER, manifest, kept: EXPECTED_DBS.map(asideDir).filter(d => fs.existsSync(d)) };
   } catch (e) {
-    for (const entry of journal.reverse()) {
-      const target = targets[entry.name];
-      if (entry.placed) fs.rmSync(target, { force: true });
-      for (const ext of ['-wal', '-shm']) if (!entry.moved.some(([f]) => f === target + ext)) fs.rmSync(target + ext, { force: true });
-      for (const [from, aside] of entry.moved) fs.renameSync(aside, from);
-    }
-    cleanupStaged();
-    throw new Error(`還原失敗，已恢復原狀：${e.message}`);
+    if (e instanceof RestoreError || e instanceof RestoreRollbackError) throw e;
+    // 切換前的失敗：正式檔案都沒動過
+    cleanupStaging();
+    endMaintenance(lock);
+    throw e;
   }
-  return { restored: RESTORE_ORDER, manifest, kept_suffix: `.pre-restore-${ts}` };
+}
+
+// 依 journal 反向復原。只移動本次搬過的檔案；任何一步失敗就保留維護鎖並列出檔案位置。
+function rollback(state, save, cause) {
+  state.status = 'rolling_back'; state.cause = String(cause && cause.message); save();
+  const problems = [];
+  for (const j of [...state.journal].reverse()) {
+    try {
+      if (j.op === 'placed') {
+        if (fs.existsSync(j.staged)) throw new Error(`暫存位置已有檔案：${j.staged}`);
+        fs.renameSync(j.path, j.staged);           // 本次放上的新檔移回暫存目錄（不刪除）
+      } else if (j.op === 'moved') {
+        if (fs.existsSync(j.from)) throw new Error(`原位置已有檔案，不覆寫：${j.from}`);
+        fs.renameSync(j.to, j.from);               // 已移出的原檔搬回
+      }
+      j.undone = true; save();
+    } catch (e) { problems.push(`${j.op} ${j.from || j.path}：${e.message}`); }
+  }
+  // 確認：每個搬過的原檔都回到原位
+  for (const j of state.journal) if (j.op === 'moved' && !fs.existsSync(j.from)) problems.push(`原檔未回到原位：${j.from}（在 ${j.to}）`);
+  if (problems.length) {
+    state.status = 'rollback_failed'; state.problems = problems; save();
+    const where = state.journal.map(j => j.op === 'moved' ? `原檔 ${j.from} ← 可能在 ${j.to}` : `新檔 ${j.path}（暫存 ${j.staged}）`).join('\n  ');
+    throw new RestoreRollbackError(`還原失敗，且復原未完成；維護鎖保留，服務無法啟動。\n原因：${cause.message}\n問題：\n  ${problems.join('\n  ')}\n檔案位置：\n  ${where}`);
+  }
+  state.status = 'rolled_back'; save();
 }

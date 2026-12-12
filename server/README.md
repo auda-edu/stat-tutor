@@ -61,7 +61,7 @@ explain ──（模型 done=true 或已追問 3 次）──▶ transfer ──
 | 模型失敗／逾時／輸出不合 schema | 502／504，不寫入回合；可用同一 `request_id`（新 attempt）或新的 id 重送 |
 | attempt 過期後才回來 | 409 `attempt_expired` 或（已被接手）409 `superseded`，結果丟棄 |
 
-**單實例**：原型只允許一個 student-api 實例。啟動時在 tutor.db 取得租約（`instance_lease`，心跳每 `LEASE_MS/3`），取得後才做啟動復原（殘留 pending 標成 expired）；另一個實例的心跳仍新鮮（預設 30 秒內）就拒絕啟動，避免啟動復原與舊實例重疊。正常停止（SIGTERM）會釋放租約；當掉時要等租約過期才能重啟（Docker 會自動重試）。
+**單實例**：原型只允許一個 student-api 實例（保證範圍是受控的單一容器）。啟動時在同一交易內取得 tutor.db 租約（`instance_lease`）並清理殘留 pending；另一個實例的心跳仍新鮮（預設 30 秒內）就拒絕啟動。每次預留與提交的交易都核對租約仍屬於本實例，被接手的舊實例回 503 `lease_lost`、結果丟棄。心跳遇到 SQLITE_BUSY 只記錄、下一拍再試，確定被接手才退出。正常停止（SIGTERM）釋放租約。admin 在 admin.db 也有自己的租約（還原時用來判斷是否停止）。維護中（還原期間）兩個服務都拒絕啟動。
 
 學生端回應只有：題目、R 輸出（作業模式）、自己的作答、助教回覆、輪到時的遷移題、分數／等級／評語、規準等級名稱。
 不含標準答案、核心要素、迷思代碼與說明、規準說明、模型與提示版本（`test/leak.test.js`）。
@@ -109,9 +109,10 @@ DATA_CLASSIFICATION=synthetic npm run backup -- --out backups
 
 ## 備份與還原
 
-- 快照：先對 tutor、research、admin 三庫各取寫入鎖（其他寫入者暫停等待），全部鎖到後才 online backup，所以三庫是同一時間點；manifest 必須恰好一組完整檔案。
+- 快照：先對 tutor、research、admin 三庫各取寫入鎖（其他寫入者暫停等待），全部鎖到後才 online backup，所以三庫是同一時間點；manifest 記錄持鎖時間 `lock_held_ms`，必須恰好一組完整檔案。拿不到鎖（SQLITE_BUSY 超過等待時間）就放棄並放掉已拿到的鎖。
 - 加密：`BACKUP_PASSPHRASE` 有設就 AES-256-GCM。`DATA_CLASSIFICATION` 不是 `synthetic`（未設定視為正式資料）時缺金鑰就拒絕；明文備份的 manifest 標「未加密：僅限合成資料」。
-- 還原：預檢全部目標（服務必須停止、目標可寫）→ 全部暫存、解密、integrity_check、必要資料表 → 依序（研究 → 管理 → 學生）切換，原檔（含 -wal、-shm）改名保留；任何一步失敗就把已切換的全部換回，原資料維持可用，服務請保持停止。
+- 還原：維護鎖 → 確認 student-api 與 admin 都停止（狀態未知一律停止）→ 暫存到新目錄並驗證（含結構版本；mode 0660、GID 明確設定）→ 再確認一次 → 依 journal 切換；失敗時只復原本次動過的檔案，確實復原才回報成功，復原失敗則保留維護鎖並列出檔案位置。細節與人工復原見 `deploy/README.md`。
+- 結構版本：三個資料庫都有 `PRAGMA user_version`；舊版原型的資料庫不能沿用，啟動時明確報錯。
 
 ## 第 1 階段還沒做的
 

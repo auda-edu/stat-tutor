@@ -7,7 +7,11 @@ import { DatabaseSync } from 'node:sqlite';
 import { studentEnv, Tab, tmpDir } from './helpers.js';
 import { openResearchDb } from '../src/db/research.js';
 import { openAdminDb, recordUnlock } from '../src/db/admin.js';
-import { snapshot, restore, prune, readManifest, BackupPolicyError, SYNTHETIC_ONLY_NOTE } from '../src/core/backup.js';
+import { snapshot, restore, prune, readManifest, BackupPolicyError, SYNTHETIC_ONLY_NOTE, ServiceStateError, RestoreError, RestoreRollbackError } from '../src/core/backup.js';
+import { acquireLease } from '../src/core/lease.js';
+import { maintenancePath, beginMaintenance, endMaintenance, assertNotInMaintenance, MaintenanceError } from '../src/core/maintenance.js';
+import { spawnSync } from 'node:child_process';
+import { ROOT } from './helpers.js';
 
 async function populated() {
   const env = await studentEnv();
@@ -132,12 +136,6 @@ test('切換到一半失敗：已切換的全部換回，原資料仍可用', as
   assert.deepEqual(fs.readdirSync(path.dirname(targets.research)).filter(x => x.includes('pre-restore')), []);
 });
 
-test('student-api 仍在執行（租約有效）時拒絕還原', async () => {
-  const { targets, before, snapB } = await deployed();
-  assert.throws(() => restore(snapB.dir, targets, { force: true, isServiceRunning: () => true }), /停止服務/);
-  assertUnchanged(targets, before);
-});
-
 test('保留期：超過天數的快照會被刪除', () => {
   const out = tmpDir();
   const old = path.join(out, 'snapshot-old'); fs.mkdirSync(old);
@@ -145,4 +143,148 @@ test('保留期：超過天數的快照會被刪除', () => {
   fs.mkdirSync(path.join(out, 'snapshot-new'));
   assert.deepEqual(prune(out, 30), ['snapshot-old']);
   assert.ok(fs.existsSync(path.join(out, 'snapshot-new')));
+});
+
+// ── 停機判斷與維護鎖 ──
+test('只有 admin 在跑時拒絕還原；student-api 在跑時也拒絕；維護鎖會被解除、原資料不動', async () => {
+  const { targets, snapB } = await deployed();
+  for (const [db, lease] of [['admin', 'admin'], ['tutor', 'student-api']]) {
+    const d = new DatabaseSync(targets[db]);
+    const id = acquireLease(d, lease);
+    d.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const before = Object.fromEntries(Object.entries(targets).map(([k, f]) => [k, fs.readFileSync(f)]));
+    assert.throws(() => restore(snapB.dir, targets, { force: true }), e => e instanceof ServiceStateError && e.message.includes(lease));
+    assertUnchanged(targets, before);
+    assert.ok(!fs.existsSync(maintenancePath(targets.tutor)), '拒絕後應解除維護鎖');
+    d.prepare('DELETE FROM instance_lease WHERE instance_id = ?').run(id);
+    d.close();
+  }
+  // 租約已過期（服務當掉）視為停止
+  const d = new DatabaseSync(targets.admin);
+  acquireLease(d, 'admin', { now: Date.now() - 120000 }); d.close();
+  assert.deepEqual(restore(snapB.dir, targets, { force: true }).restored, ['research', 'admin', 'tutor']);
+});
+
+test('無法讀取服務狀態時拒絕還原', async () => {
+  const { targets, snapB } = await deployed();
+  fs.writeFileSync(targets.admin, 'not a sqlite database at all, just junk bytes'.repeat(50));
+  const junk = fs.readFileSync(targets.admin);
+  assert.throws(() => restore(snapB.dir, targets, { force: true }), e => e instanceof ServiceStateError && /無法判斷/.test(e.message));
+  assert.ok(fs.readFileSync(targets.admin).equals(junk));
+});
+
+test('已有維護鎖時拒絕還原（可能另一個還原進行中或上次中斷）', async () => {
+  const { targets, before, snapB } = await deployed();
+  const p = beginMaintenance(targets.tutor, { by: 'test' });
+  assert.throws(() => restore(snapB.dir, targets, { force: true }), MaintenanceError);
+  assert.ok(fs.existsSync(p), '別人的維護鎖不能被刪');
+  assertUnchanged(targets, before);
+  endMaintenance(p);
+});
+
+test('維護期間兩個服務都拒絕啟動', async () => {
+  const dir = tmpDir();
+  const tutor = path.join(dir, 'tutor', 'tutor.db');
+  const p = beginMaintenance(tutor, { by: 'test' });
+  assert.throws(() => assertNotInMaintenance(tutor), MaintenanceError);
+  const env = { ...process.env, DATA_DIR: dir, CONTENT_DIR: path.join(ROOT, 'content.example'), HASH_PEPPER: 'maint-pepper-0123456789', STUDENT_PORT: '0', ADMIN_PORT: '0' };
+  for (const entry of ['src/student/main.js', 'src/admin/main.js']) {
+    const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', entry], { cwd: ROOT, env, encoding: 'utf8', timeout: 15000 });
+    assert.equal(r.status, 1, entry + r.stdout + r.stderr);
+    assert.match(r.stdout, /"error":"maintenance"/);
+  }
+  assert.ok(!fs.existsSync(tutor), '維護期間不應建立資料庫');
+  endMaintenance(p);
+});
+
+test('還原檔的 mode 明確設為 0660（不依賴 umask）', { skip: process.platform === 'win32' && '需要 POSIX 權限' }, async () => {
+  const { paths } = await populated();
+  const snap = await snapshot(paths, tmpDir(), { dataClass: 'synthetic' });
+  const old = process.umask(0o077);
+  try {
+    const targets = freshTargets();
+    restore(snap.dir, targets, { gid: process.getgid() });
+    for (const f of Object.values(targets)) assert.equal(fs.statSync(f).mode & 0o777, 0o660, f);
+  } finally { process.umask(old); }
+});
+
+// ── 回滾：側檔逐檔搬移中途失敗 ──
+// 用子程序寫入後直接結束（不 close、不 checkpoint），讓資料只在 -wal 裡
+function walOnlyDb(file, rows) {
+  const code = `
+    const { DatabaseSync } = require('node:sqlite');
+    const d = new DatabaseSync(process.argv[1]);
+    d.exec('PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0; CREATE TABLE IF NOT EXISTS pending_rows(i)');
+    for (let i = 0; i < ${rows}; i++) d.prepare('INSERT INTO pending_rows VALUES (?)').run(i);
+    process.exit(0);`;
+  const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', '-e', code, file], { encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(fs.existsSync(file + '-wal') && fs.statSync(file + '-wal').size > 0, '應有未 checkpoint 的 -wal');
+}
+
+for (const failAt of ['-wal', '-shm']) {
+  test(`回滾：tutor 搬移 ${failAt} 時失敗 → 只搬回已移出的檔案、不刪未移動的側檔，未 checkpoint 的資料仍在`, async () => {
+    const { targets, snapB } = await deployed();
+    walOnlyDb(targets.tutor, 7);
+    const sides = ['', '-wal', '-shm'].map(e => [e, fs.existsSync(targets.tutor + e) && fs.readFileSync(targets.tutor + e)]);
+    assert.throws(() => restore(snapB.dir, targets, { force: true, _hooks: { beforeMove: f => { if (f === targets.tutor + failAt) throw new Error('模擬搬移失敗'); } } }),
+      e => e instanceof RestoreError && /已恢復原狀/.test(e.message));
+    // 主檔與 -wal 內容完全相同；-shm 是共享記憶體索引（讀取者會重建），只要求沒被刪
+    for (const [e, buf] of sides) {
+      if (!buf) continue;
+      assert.ok(fs.existsSync(targets.tutor + e), `tutor${e} 不見了`);
+      if (e !== '-shm') assert.ok(fs.readFileSync(targets.tutor + e).equals(buf), `tutor${e} 與原本不同`);
+    }
+    assert.equal(count(targets.tutor, 'SELECT COUNT(*) n FROM pending_rows'), 7);
+    assert.ok(!fs.existsSync(maintenancePath(targets.tutor)));
+    for (const n of ['tutor', 'research', 'admin']) {
+      assert.deepEqual(fs.readdirSync(path.dirname(targets[n])).filter(x => /restore-staging|pre-restore/.test(x)), [], n);
+    }
+  });
+}
+
+test('復原本身失敗：保留維護鎖、服務無法啟動、錯誤列出檔案位置', async () => {
+  const { targets, snapB } = await deployed();
+  let movedMain = null;
+  const err = (() => { try {
+    restore(snapB.dir, targets, { force: true, _hooks: {
+      beforeMove: f => { if (f === targets.admin) movedMain = f; },
+      beforePlace: n => { if (n === 'admin') { fs.writeFileSync(targets.admin, 'someone else wrote here'); throw new Error('模擬放置失敗'); } },
+    } });
+  } catch (e) { return e; } })();
+  assert.ok(err instanceof RestoreRollbackError, String(err));
+  assert.match(err.message, /維護鎖保留/);
+  assert.match(err.message, /pre-restore-/);
+  const lock = maintenancePath(targets.tutor);
+  assert.ok(fs.existsSync(lock));
+  const st = JSON.parse(fs.readFileSync(lock, 'utf8'));
+  assert.equal(st.status, 'rollback_failed');
+  assert.ok(st.journal.length >= 2);
+  assert.throws(() => assertNotInMaintenance(targets.tutor), MaintenanceError);
+  assert.ok(movedMain);
+  // 被搬開的 admin 原檔仍完整保存在 pre-restore 目錄
+  const aside = st.journal.find(j => j.op === 'moved' && j.from === targets.admin).to;
+  assert.ok(count(aside, 'SELECT COUNT(*) n FROM unlock_events') >= 1);
+});
+
+test('結構版本不符的快照拒絕還原', async () => {
+  const { paths } = await populated();
+  const d = new DatabaseSync(paths.research); d.exec('PRAGMA user_version = 1'); d.close();
+  const snap = await snapshot(paths, tmpDir(), { dataClass: 'synthetic' });
+  assert.throws(() => restore(snap.dir, freshTargets()), /結構版本/);
+});
+
+test('備份記錄持鎖時間', async () => {
+  const { paths } = await populated();
+  const snap = await snapshot(paths, tmpDir(), { dataClass: 'synthetic' });
+  assert.ok(Number.isInteger(snap.manifest.lock_held_ms) && snap.manifest.lock_held_ms >= 0);
+});
+
+test('備份取不到寫入鎖時放棄並放掉已拿到的鎖', async () => {
+  const { paths } = await populated();
+  const holder = new DatabaseSync(paths.admin);
+  holder.exec('BEGIN IMMEDIATE');
+  await assert.rejects(snapshot(paths, tmpDir(), { dataClass: 'synthetic', busyTimeoutMs: 50 }), /忙碌/);
+  holder.exec('ROLLBACK'); holder.close();
+  const w = new DatabaseSync(paths.tutor); w.exec('PRAGMA busy_timeout = 0'); w.exec('BEGIN IMMEDIATE; ROLLBACK'); w.close();
 });

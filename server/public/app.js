@@ -2,8 +2,11 @@
 const $ = id => document.getElementById(id);
 
 import { newRequestId } from './rid.js';
+import { submitAnswer, makeSubmission } from './submit.js';
+// 畫面世代：開始新題、登出、重新登入時 +1；舊世代的回覆與輪詢一律忽略
+let gen = 0;
 let S = null;            // 伺服器回傳的 session 檢視
-let pendingReq = null;   // { id, text, version }：送出後到成功前保留，斷線重送用同一個 request_id 與版本
+let pendingReq = null;   // 凍結的 { sessionId, requestId, text, version }：送出後到成功前保留，重送用同一組值
 
 async function api(method, url, body) {
   const r = await fetch(url, { method, credentials: 'same-origin',
@@ -59,7 +62,12 @@ async function boot() {
   $('startRow').innerHTML = '';
   for (const o of me.d.offered) {
     const b = document.createElement('button'); b.className = 'go'; b.textContent = `開始：${o.name}（${o.mode_name}）`;
-    b.onclick = async () => { const r = await api('POST', '/api/sessions', { concept: o.concept, mode: o.mode }); if (r.status === 200) { S = r.d.session; pendingReq = null; status(''); render(); } };
+    b.onclick = async () => {
+      const g = ++gen; pendingReq = null;
+      const r = await api('POST', '/api/sessions', { concept: o.concept, mode: o.mode });
+      if (g !== gen) return;
+      if (r.status === 200) { S = r.d.session; status(''); render(); }
+    };
     $('startRow').append(b);
   }
   const cur = await api('GET', '/api/sessions/current');
@@ -69,25 +77,24 @@ async function boot() {
 async function send() {
   const text = $('ans').value.trim();
   if (!S || !text) { status('先寫下你的想法再送出。'); return; }
-  if (!pendingReq || pendingReq.text !== text || pendingReq.version !== S.turn_version) pendingReq = { id: newRequestId(), text, version: S.turn_version };
+  if (!pendingReq || pendingReq.sessionId !== S.session_id || pendingReq.text !== text || pendingReq.version !== S.turn_version) {
+    pendingReq = makeSubmission(S, newRequestId(), text);
+  }
+  const sub = pendingReq, g = gen;
+  const isCurrent = () => g === gen && S && S.session_id === sub.sessionId;
   $('send').disabled = true; $('ans').disabled = true;
   status(S.state === 'transfer' ? '評分中…' : '助教思考中…');
-  for (let attempt = 0; attempt < 20; attempt++) {
-    let r;
-    try { r = await api('POST', `/api/sessions/${S.session_id}/answer`, { request_id: pendingReq.id, text, turn_version: pendingReq.version }); }
-    catch { await new Promise(ok => setTimeout(ok, 1500)); continue; }   // 斷線：同一 request_id 重送
-    if (r.status === 202) { await new Promise(ok => setTimeout(ok, 1500)); continue; }  // 伺服器還在處理
-    if (r.status === 200) { S = r.d.session; pendingReq = null; $('ans').value = ''; status(''); render(); return; }
-    if (r.status === 401) return boot();
-    status(ERR[r.d.error] || '發生錯誤，請再送出一次。', true);
-    if (r.d.error === 'version_conflict' || r.d.error === 'superseded') {
-      const v = await api('GET', `/api/sessions/${S.session_id}`); S = v.d.session; pendingReq = null; render();
-      $('ans').value = text; status(ERR.version_conflict, true);
-      if (S.state === 'done') return;
-      break;
-    }
-    if (r.d.error === 'session_closed') { const v = await api('GET', `/api/sessions/${S.session_id}`); S = v.d.session; render(); return; }
-    break;
+  const out = await submitAnswer({ api, sub, isCurrent });
+  if (out.kind === 'cancelled') return;                     // 已切換題目或登出：忽略舊回覆
+  if (out.kind === 'ok') { S = out.session; pendingReq = null; $('ans').value = ''; status(''); render(); return; }
+  if (out.status === 401) return boot();
+  status(ERR[out.error] || '發生錯誤，請再送出一次。', true);
+  if (out.error === 'version_conflict' || out.error === 'superseded' || out.error === 'session_closed') {
+    const v = await api('GET', `/api/sessions/${sub.sessionId}`);
+    if (!isCurrent()) return;
+    S = v.d.session; pendingReq = null; render();
+    if (out.error !== 'session_closed') { $('ans').value = text; status(ERR.version_conflict, true); }
+    if (S.state === 'done') return;
   }
   $('send').disabled = false; $('ans').disabled = false;
 }
@@ -95,9 +102,9 @@ async function send() {
 $('doLogin').onclick = async () => {
   const r = await api('POST', '/api/login', { login: $('login').value.trim(), token: $('token').value.trim() });
   if (r.status !== 200) { $('loginSt').textContent = ERR[r.d.error] || '登入失敗'; return; }
-  $('token').value = ''; boot();
+  $('token').value = ''; gen++; pendingReq = null; boot();
 };
-$('logout').onclick = async () => { await api('POST', '/api/logout', {}); S = null; $('log').innerHTML = ''; boot(); };
+$('logout').onclick = async () => { gen++; pendingReq = null; S = null; $('log').innerHTML = ''; await api('POST', '/api/logout', {}); boot(); };
 $('send').onclick = send;
 $('ans').addEventListener('keydown', e => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) send(); });
 boot();
