@@ -1,0 +1,274 @@
+name: server tests
+on:
+  pull_request:
+    paths: ['server/**', 'deploy/**', '.github/workflows/server-test.yml']
+  push:
+    branches: [main]
+    paths: ['server/**', 'deploy/**']
+
+jobs:
+  test:
+    name: npm test（程序內）
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: server } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.15.0' }
+      - run: npm ci
+      - run: npm test
+
+  compose:
+    name: docker compose（容器內）
+    runs-on: ubuntu-latest
+    env:
+      CF: -f docker-compose.yml -f docker-compose.ci.yml
+    steps:
+      - run: echo "D=$RUNNER_TEMP/st" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.15.0' }
+
+      - name: 用範本產生 .env 並渲染 compose
+        working-directory: deploy
+        run: |
+          set -eu
+          cp .env.example .env
+          set_env() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else echo "$1=$2" >> .env; fi; }
+          set_env HASH_PEPPER ci-pepper-0123456789abcdef
+          set_env DATA_ROOT "$D/data"
+          set_env CONTENT_PATH "$D/content"
+          set_env BACKUP_ROOT "$D/backups"
+          set_env RESTORE_ROOT "$D/restore"
+          set_env LOCK_ROOT "$D/lock"
+          set_env TS_STATE_ROOT "$D/ts"
+          # 正式範本先渲染一次（不帶 CI 覆寫）
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml config --services
+          # CI：沒有 Tailscale key、走 http
+          set_env COOKIE_SECURE false
+          set_env STUDENT_BIND 0.0.0.0
+          set_env ADMIN_BIND 0.0.0.0
+          set_env RESEARCH_ENABLED true
+          docker compose $CF config -q
+
+      - name: 準備資料夾與權限（不同 UID、共用群組）
+        run: |
+          set -eu
+          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/restore $D/lock $D/ts/student $D/ts/admin $D/roster
+          sudo cp server/content.example/concepts.js $D/content/
+          sudo chown 10001:10000 $D/data/tutor $D/roster && sudo chmod 2770 $D/data/tutor $D/roster
+          sudo chown 10002:10000 $D/data/research $D/data/admin $D/backups $D/restore && sudo chmod 700 $D/data/research $D/data/admin $D/backups $D/restore
+
+      - name: build 映像
+        working-directory: deploy
+        run: docker compose $CF build
+
+      - name: 資料庫不存在時拒絕啟動；以 up.sh --init 首次啟動並等待健康檢查（逾時明確判失敗）
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF up -d student-api
+          sleep 4
+          docker compose $CF logs student-api | grep '"error":"data_missing"'
+          docker compose $CF stop student-api
+          sudo sh -c "test -z \"\$(ls -A $D/data/tutor)\""   # 沒有建立空庫
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh --init
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+          docker compose $CF logs student-api admin | grep sqlite_version
+
+      - name: 容器隔離檢查
+        working-directory: deploy
+        run: |
+          set -eu
+          test "$(docker compose $CF exec -T student-api id -u)" = 10001
+          test "$(docker compose $CF exec -T admin id -u)" = 10002
+          docker compose $CF exec -T student-api sh -c 'test ! -e /data/research && test ! -e /data/admin'
+          docker compose $CF exec -T student-api sh -c 'touch /app/x 2>/dev/null && exit 1 || exit 0'   # 根目錄唯讀
+          # 學生容器連不到 admin（不同 Docker 網路）
+          if docker compose $CF exec -T student-api wget -T 3 -qO- http://ts-admin:8788/admin/api/health; then echo "student 連得到 admin"; exit 1; fi
+          if docker compose $CF exec -T student-api wget -T 3 -qO- http://admin:8788/admin/api/health; then echo "student 連得到 admin"; exit 1; fi
+          echo "隔離檢查通過"
+
+      - name: 合成名單、教職員帳號、端到端檢查
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF run --rm -T -v $D/roster:/out student-api node --disable-warning=ExperimentalWarning scripts/gen-roster.js --out /out
+          sudo chmod -R a+rX $D/roster
+          docker compose $CF run --rm -T -e STAFF_PASSWORD=ci-teacher-0123456789 admin node --disable-warning=ExperimentalWarning scripts/create-staff.js teacher1 teacher
+          docker compose $CF run --rm -T -e STAFF_PASSWORD=ci-ra-0123456789 admin node --disable-warning=ExperimentalWarning scripts/create-staff.js ra1 ra
+          cd ../server
+          E2E_TEACHER=teacher1:ci-teacher-0123456789 E2E_RA=ra1:ci-ra-0123456789 node scripts/e2e-check.js --roster $D/roster --student http://127.0.0.1:18787 --admin http://127.0.0.1:18788
+
+      - name: 備份、拒絕明文正式備份
+        working-directory: deploy
+        run: |
+          set -eu
+          sudo DOCKER_COMPOSE="docker compose $CF" ./backup-cron.sh
+          if docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=real -e BACKUP_PASSPHRASE= backup; then echo "應拒絕明文正式備份"; exit 1; fi
+          SNAP=$(sudo ls $D/backups | grep snapshot- | head -1)
+          echo "SNAP=$SNAP" >> "$GITHUB_ENV"
+          sudo cat $D/backups/$SNAP/manifest.json
+
+      - name: 還原到新目錄（服務照常執行、umask 022），不碰使用中的資料
+        working-directory: deploy
+        run: |
+          set -eu
+          # restore 服務沒有掛任何資料卷
+          docker compose $CF --profile tools config --format json | node -e 'const c=JSON.parse(require("fs").readFileSync(0)); const v=c.services.restore.volumes.map(x=>x.target).sort(); console.log(v); if (v.join()!=="/backups,/restore") process.exit(1)'
+          sudo find $D/data -path '*-wal' -prune -o -path '*-shm' -prune -o -printf '%P %u:%g %m\n' | sort > $RUNNER_TEMP/live-before.txt
+          OUT=$(docker compose $CF --profile tools run --rm -T --entrypoint sh restore -c "umask 022 && exec node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP")
+          echo "$OUT"
+          NAME=$(echo "$OUT" | head -1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+          test -n "$NAME"
+          echo "RESTORED=$D/restore/$NAME" >> "$GITHUB_ENV"
+          sudo find $D/data -path '*-wal' -prune -o -path '*-shm' -prune -o -printf '%P %u:%g %m\n' | sort > $RUNNER_TEMP/live-after.txt
+          diff $RUNNER_TEMP/live-before.txt $RUNNER_TEMP/live-after.txt   # 使用中的資料目錄：檔案、擁有者、權限都沒變
+          sudo sh -c "stat -c '%n %u:%g %a' $D/restore/$NAME $D/restore/$NAME/* $D/restore/$NAME/*/*"
+          for f in tutor/tutor.db research/research.db admin/admin.db; do
+            test "$(sudo stat -c '%g %a' $D/restore/$NAME/$f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }
+          done
+          test "$(sudo stat -c '%g %a' $D/restore/$NAME/tutor)" = "10000 2770"
+          test "$(sudo stat -c '%a' $D/restore/$NAME/research)" = "700"
+          sudo test -f $D/restore/$NAME/RESTORED.json
+          curl -fsS http://127.0.0.1:18787/api/health   # 服務沒有受影響
+
+      - name: 切換腳本：stop 無效、容器仍在執行 → 中止，維護鎖保留，執行中的入口回 503
+        working-directory: deploy
+        run: |
+          set -eu
+          # 替身：stop 不做事（模擬容器停不下來），其餘指令都是真的 docker compose
+          printf '#!/bin/sh\n[ "$1" = stop ] && exit 0\nexec docker compose -f docker-compose.yml -f docker-compose.ci.yml "$@"\n' > $RUNNER_TEMP/dc-nostop
+          chmod +x $RUNNER_TEMP/dc-nostop
+          if sudo DOCKER_COMPOSE=$RUNNER_TEMP/dc-nostop ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch1.txt 2>&1; then cat $RUNNER_TEMP/switch1.txt; echo "應中止"; exit 1; fi
+          cat $RUNNER_TEMP/switch1.txt
+          grep -q "的狀態是 'running'" $RUNNER_TEMP/switch1.txt
+          test -e $D/lock/MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE && sudo test -d $RESTORED
+          ls -d $D/data.before-* 2>/dev/null && { echo "不應換目錄"; exit 1; } || true
+          # 部署維護鎖存在：仍在執行的服務對業務請求回 503，健康檢查照常
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"login":"x","token":"y"}' http://127.0.0.1:18787/api/login)" = 503
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"username":"x","password":"y"}' http://127.0.0.1:18788/admin/api/login)" = 503
+          curl -fsS http://127.0.0.1:18787/api/health
+          # 切換未完成：up.sh 拒絕
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh; then echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          # 依手冊放棄這次切換；解鎖後入口立即恢復（不需重啟）
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"login":"x","token":"y"}' http://127.0.0.1:18787/api/login)" != 503
+
+      - name: 切換腳本：容器狀態不明 → 中止；維護期間服務拒絕啟動、up.sh 拒絕；依手冊放棄
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF stop admin && docker compose $CF rm -f admin   # admin 沒有容器：狀態不明
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch2.txt 2>&1; then cat $RUNNER_TEMP/switch2.txt; echo "應中止"; exit 1; fi
+          cat $RUNNER_TEMP/switch2.txt
+          grep -q "找不到 admin 的容器（狀態不明）" $RUNNER_TEMP/switch2.txt
+          test -e $D/lock/MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh > $RUNNER_TEMP/up.txt 2>&1; then cat $RUNNER_TEMP/up.txt; echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          cat $RUNNER_TEMP/up.txt
+          # 直接 docker compose up（不受支援的方式）也會被服務本身拒絕
+          docker compose $CF up -d --no-recreate student-api
+          sleep 5
+          docker compose $CF logs student-api | grep '"error":"maintenance"'
+          if curl -fsS http://127.0.0.1:18787/api/health; then echo "維護期間不應啟動"; exit 1; fi
+          docker compose $CF stop student-api
+          # 依手冊放棄：移除兩個維護鎖，用 up.sh 啟動
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+
+      - name: 切換驗證失敗（admin 寫入探測失敗）：驗證期間入口不接受任何業務寫入，失敗後維持關閉與維護鎖
+        working-directory: deploy
+        run: |
+          set -eu
+          NAME=$(basename $RESTORED)
+          # 讓 admin 的寫入探測失敗：還原資料的 research.db 放一個同名 view（探測表無法寫入）
+          docker compose $CF --profile tools run --rm -T --entrypoint node restore -e "new (require('node:sqlite').DatabaseSync)('/restore/$NAME/research/research.db').exec('CREATE VIEW ops_write_probe AS SELECT 1 AS id')"
+          NODE=$(command -v node)
+          q() { sudo $NODE -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true}); console.log(process.argv.slice(2).map(t=>d.prepare('SELECT COUNT(*) n FROM '+t).get().n).join(' '))" "$@"; }
+          BEFORE_T=$(q $RESTORED/tutor/tutor.db students student_sessions sessions)
+          BEFORE_A=$(q $RESTORED/admin/admin.db staff_sessions audit_log)
+          # 業務請求：維護鎖出現後才開始送，只記錄送出前後鎖都存在的回應（有效的學生一次性密碼與教師帳密）
+          L=$(sed -n 4p $D/roster/roster.csv | cut -d, -f1); T=$(sed -n 4p $D/roster/roster.csv | cut -d, -f2)
+          rm -f $RUNNER_TEMP/hammer.txt $RUNNER_TEMP/hammer-stop; touch $RUNNER_TEMP/hammer.txt
+          (
+            while [ ! -e $D/lock/MAINTENANCE ] && [ ! -e $RUNNER_TEMP/hammer-stop ]; do sleep 0.05; done
+            while [ ! -e $RUNNER_TEMP/hammer-stop ]; do
+              pre=0; [ -e $D/lock/MAINTENANCE ] && pre=1
+              ph=$(sed -n 's/^phase=//p' $D/lock/MAINTENANCE 2>/dev/null || true)
+              s=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "{\"login\":\"$L\",\"token\":\"$T\"}" http://127.0.0.1:18787/api/login || true)
+              a=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"username":"teacher1","password":"ci-teacher-0123456789"}' http://127.0.0.1:18788/admin/api/login || true)
+              [ "$pre" = 1 ] && [ -e $D/lock/MAINTENANCE ] && echo "$s $a ${ph:-?}" >> $RUNNER_TEMP/hammer.txt
+              sleep 0.1
+            done
+          ) &
+          HAMMER=$!
+          if sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch3.txt 2>&1; then cat $RUNNER_TEMP/switch3.txt; echo "應失敗"; exit 1; fi
+          sleep 2   # 失敗後（服務已停、鎖仍在）再多送幾次
+          touch $RUNNER_TEMP/hammer-stop; wait $HAMMER
+          cat $RUNNER_TEMP/switch3.txt
+          grep -q "admin 寫入探測失敗" $RUNNER_TEMP/switch3.txt
+          grep -q '"write_probe":"ok","uid":10001' $RUNNER_TEMP/switch3.txt   # student 探測先通過（服務確實已啟動）
+          echo "業務請求回應（學生 管理 切換階段）："; sort $RUNNER_TEMP/hammer.txt | uniq -c
+          test -s $RUNNER_TEMP/hammer.txt
+          if grep -vE '^(503|000) (503|000) ' $RUNNER_TEMP/hammer.txt; then echo "維護期間入口接受了請求"; exit 1; fi
+          # 切換後重新啟動的服務在驗證階段（health／write-probe）確實在線並回 503
+          grep -qE '^503 503 (health|write-probe)$' $RUNNER_TEMP/hammer.txt
+          # 失敗後：維護鎖保留且已收回啟動許可、服務停止、入口關閉
+          test -e $D/lock/MAINTENANCE && ! grep -q 'services=allowed' $D/lock/MAINTENANCE
+          if curl -fsS -m 3 http://127.0.0.1:18787/api/health; then echo "失敗後入口應關閉"; exit 1; fi
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh; then echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          # 還原資料（現在是 DATA_ROOT）沒有任何業務寫入；只有可辨識的探測資料
+          test "$(q $D/data/tutor/tutor.db students student_sessions sessions)" = "$BEFORE_T"
+          test "$(q $D/data/admin/admin.db staff_sessions audit_log)" = "$BEFORE_A"
+          sudo $NODE -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true}); const r=d.prepare('SELECT kind, service FROM ops_write_probe').all(); console.log(r); if (r.length!==1||r[0].kind!=='restore-switch-write-probe') process.exit(1)" $D/data/tutor/tutor.db
+          # 依手冊回到還原前
+          OLD=$(ls -d $D/data.before-*)
+          sudo mv $D/data $D/restore/failed-$NAME && sudo mv $OLD $D/data
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+
+      - name: 切換成功：入口在驗證通過後才恢復；兩種 UID 寫入探測，之後新登入與新作答
+        working-directory: deploy
+        run: |
+          set -eu
+          OUT=$(docker compose $CF --profile tools run --rm -T restore /backups/$SNAP)
+          NAME=$(echo "$OUT" | head -1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+          RESTORED2=$D/restore/$NAME
+          sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED2
+          test ! -e $D/lock/MAINTENANCE && test ! -e $D/lock/ops.lock.d
+          OLD=$(ls -d $D/data.before-*)
+          sudo test -e $OLD/tutor/MAINTENANCE && sudo test -f $D/data/RESTORED.json && sudo test ! -e $RESTORED2
+          sudo sh -c "stat -c '%n %u:%g %a' $D/data $D/data/* $D/data/*/*"
+          for f in $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db; do
+            test "$(sudo stat -c '%g %a' $f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }
+          done
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+          cd ../server
+          E2E_TEACHER=teacher1:ci-teacher-0123456789 E2E_RA=ra1:ci-ra-0123456789 node scripts/e2e-check.js --post-restore --roster $D/roster --student http://127.0.0.1:18787 --admin http://127.0.0.1:18788
+          sudo ls -la $D/data/tutor
+
+      - name: 日誌不含作答原文或帳密
+        working-directory: deploy
+        run: |
+          docker compose $CF logs student-api admin > $RUNNER_TEMP/logs.txt 2>&1
+          if grep -E '110201001|ci-teacher-|ci-ra-|ci-pepper|犯錯' $RUNNER_TEMP/logs.txt; then echo "日誌洩漏"; exit 1; fi
+          echo "日誌檢查通過"
+
+      - name: 收尾
+        if: always()
+        working-directory: deploy
+        run: |
+          docker compose $CF ps -a || true
+          docker compose $CF logs --tail 50 || true
+          docker compose $CF down || true

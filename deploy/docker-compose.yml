@@ -1,0 +1,177 @@
+# stat-tutor 第 1 階段（ACL NAS，合成資料，只在 tailnet 內提供）
+#
+# 入口：student-api 與 admin 各配一個 Tailscale sidecar（各自的 MagicDNS 主機名），由 tailscale serve 提供 HTTPS。
+#   https://<TS_HOSTNAME_STUDENT>.<tailnet>.ts.net  → student-api（127.0.0.1:8787，只在 sidecar 的網路命名空間內）
+#   https://<TS_HOSTNAME_ADMIN>.<tailnet>.ts.net    → admin（127.0.0.1:8788）
+#   兩個不同主機名 + host-only、Secure 的 __Host- cookie：兩邊的 cookie 互不相通；HTTPS 讓瀏覽器有安全上下文。
+#   主機不開任何埠（沒有 ports:）。
+# 隔離：學生端（ts-student + student-api）與管理端（ts-admin + admin）在不同 Docker 網路，學生容器連不到 admin。
+#   student-api 不掛 research、admin 資料夾；兩個服務用不同 UID，只共用 tutor 資料夾的群組。
+# 記憶體上限合計 1 GB：ts-student 128 + student-api 384 + ts-admin 128 + admin 256 + backup 或 restore（需要時才跑，不同時）128 MB。
+# 不掛 Docker socket；應用容器根目錄唯讀、cap_drop ALL、no-new-privileges。
+# 啟動與更新只用 ./up.sh（與排程備份、還原切換共用互斥鎖）。部署維護鎖 LOCK_ROOT/MAINTENANCE 在資料目錄之外，
+#   唯讀掛進 student-api、admin、backup（/lock）：存在時服務拒絕啟動、對外回 503、備份拒絕。
+#   REQUIRE_DATA=true：資料庫不存在時服務拒絕啟動（不自動建立空庫；首次部署用 ./up.sh --init）。
+name: stat-tutor
+
+x-app: &app
+  build: ../server
+  image: stat-tutor-server:${IMAGE_TAG:-local}
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "9" }
+
+x-tailscale: &tailscale
+  image: tailscale/tailscale:v1.106.5@sha256:9119cc18a8d35d208f30dab95072c4311516c05f2419bc58b6f380008d10b387
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 128m
+
+services:
+  ts-student:
+    <<: *tailscale
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY_STUDENT:-}
+      TS_HOSTNAME: ${TS_HOSTNAME_STUDENT:-stat-tutor}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS_STUDENT:-}
+    volumes:
+      - ${TS_STATE_ROOT:-/volume1/stat-tutor/tailscale}/student:/var/lib/tailscale
+      - ./tailscale/serve-student.json:/config/serve.json:ro
+    networks: [student_net]
+
+  student-api:
+    <<: *app
+    network_mode: service:ts-student
+    depends_on: [ts-student]
+    user: "${STUDENT_UID:-10001}:${SHARED_GID:-10000}"
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/student/main.js"]
+    environment:
+      STAT_TUTOR_SERVICE: student
+      TUTOR_DB_PATH: /data/tutor/tutor.db
+      CONTENT_DIR: /content
+      STUDENT_BIND: ${STUDENT_BIND:-127.0.0.1}
+      STUDENT_PORT: "8787"
+      HASH_PEPPER: ${HASH_PEPPER:?請在 .env 設定 HASH_PEPPER}
+      COURSE_ID: ${COURSE_ID:-biostat-dev}
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-dev}
+      OFFERED: ${OFFERED:-p:pre}
+      MODEL_PROVIDER: ${MODEL_PROVIDER:-fake}
+      MODEL: ${MODEL:-claude-sonnet-5-5}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      MODEL_TIMEOUT_MS: ${MODEL_TIMEOUT_MS:-30000}
+      DAILY_LIMIT_PER_STUDENT: ${DAILY_LIMIT_PER_STUDENT:-200}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
+      REQUIRE_DATA: "true"
+    volumes:
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
+      - ${CONTENT_PATH:-/volume1/stat-tutor/content}:/content:ro
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
+    mem_limit: 384m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  ts-admin:
+    <<: *tailscale
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY_ADMIN:-}
+      TS_HOSTNAME: ${TS_HOSTNAME_ADMIN:-stat-tutor-admin}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS_ADMIN:-}
+    volumes:
+      - ${TS_STATE_ROOT:-/volume1/stat-tutor/tailscale}/admin:/var/lib/tailscale
+      - ./tailscale/serve-admin.json:/config/serve.json:ro
+    networks: [admin_net]
+
+  admin:
+    <<: *app
+    network_mode: service:ts-admin
+    depends_on: [ts-admin]
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
+    command: ["node", "--disable-warning=ExperimentalWarning", "src/admin/main.js"]
+    environment:
+      STAT_TUTOR_SERVICE: admin
+      TUTOR_DB_PATH: /data/tutor/tutor.db
+      RESEARCH_DB_PATH: /data/research/research.db
+      ADMIN_DB_PATH: /data/admin/admin.db
+      ADMIN_BIND: ${ADMIN_BIND:-127.0.0.1}
+      ADMIN_PORT: "8788"
+      HASH_PEPPER: ${HASH_PEPPER:?請在 .env 設定 HASH_PEPPER}
+      COURSE_ID: ${COURSE_ID:-biostat-dev}
+      AUTH_PROVIDER: ${AUTH_PROVIDER:-dev}
+      OFFERED: ${OFFERED:-p:pre}
+      RESEARCH_ENABLED: ${RESEARCH_ENABLED:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
+      REQUIRE_DATA: "true"
+    volumes:
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8788/admin/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # 備份：由 ./backup-cron.sh 執行（排程由 NAS 的 cron 呼叫）；首次部署的 ./up.sh --init 也用它建立空資料庫
+  backup:
+    <<: *app
+    restart: "no"
+    profiles: [tools]
+    network_mode: none
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
+    command: ["node", "--disable-warning=ExperimentalWarning", "scripts/backup.js", "--out", "/backups", "--keep-days", "30"]
+    environment:
+      TUTOR_DB_PATH: /data/tutor/tutor.db
+      RESEARCH_DB_PATH: /data/research/research.db
+      ADMIN_DB_PATH: /data/admin/admin.db
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+      DATA_CLASSIFICATION: ${DATA_CLASSIFICATION:-real}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
+    volumes:
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
+      - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
+    mem_limit: 128m
+
+  # 還原：只還原到 RESTORE_ROOT 底下的新目錄並驗證，不掛任何資料卷（碰不到使用中的資料）。
+  #   docker compose --profile tools run --rm restore /backups/snapshot-<時間>
+  # 切換由 ./restore-switch.sh 執行。RESTORE_ROOT 必須與 DATA_ROOT 在同一個檔案系統（切換用目錄 rename）。
+  restore:
+    <<: *app
+    restart: "no"
+    profiles: [tools]
+    network_mode: none
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
+    entrypoint: ["node", "--disable-warning=ExperimentalWarning", "scripts/restore.js"]
+    command: []
+    environment:
+      RESTORE_ROOT: /restore
+      RESTORE_GID: ${SHARED_GID:-10000}
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+    volumes:
+      - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups:ro
+      - ${RESTORE_ROOT:-/volume1/stat-tutor/restore}:/restore
+    mem_limit: 128m
+
+networks:
+  student_net: {}
+  admin_net: {}

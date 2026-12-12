@@ -36,6 +36,10 @@ Anthropic Messages API
 3. 把 Worker 網址（例如 `https://stat-tutor.xxxx.workers.dev`）填進 `config.js` 的 `API_BASE`，推上 `main`。
 4. 審查者連結可直接帶入試用碼：`https://auda-edu.github.io/stat-tutor/?code=試用碼`
 
+## 研究版（開發中）
+
+- `server/`：研究版後端第 1 階段原型（student-api、admin、SQLite），說明見 `server/README.md`；NAS 部署見 `deploy/README.md`。
+
 ## 研究版待辦
 
 - 學生端改用校內登入（NCU Portal），紀錄依學號寫入資料庫，與審查者紀錄分開。

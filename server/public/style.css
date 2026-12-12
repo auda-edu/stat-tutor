@@ -1,0 +1,48 @@
+/* 沿用試用版 index.html 的樣式（不載入外部字型，避免對外連線） */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0f1217);--ink:light-dark(#10131a,#e8eaee);--mute:light-dark(#5b6170,#9aa1ad);--line:light-dark(#dde1e7,#2a2f38);--soft:light-dark(#f3f5f8,#171b22);--blue:light-dark(#0b4f8a,#7fb3e6);--red:light-dark(#c1121f,#ff6b74);--term:light-dark(#10131a,#05070a);--termink:#d8dee8}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 "Noto Sans TC",system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:"Noto Serif TC",serif;line-height:1.2;margin:0;text-wrap:balance}
+h1{font-size:clamp(28px,4vw,40px)}h2{font-size:22px}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+header.band{border-bottom:1px solid var(--line);padding-bottom:20px}
+header p{margin:8px 0 0;color:var(--mute);max-width:70ch}
+.grid{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:28px;align-items:start}
+@media(max-width:860px){.grid{grid-template-columns:minmax(0,1fr)}}
+.panel{border:1px solid var(--line);border-radius:10px;padding:20px;background:var(--bg)}
+label.f{display:block;font-size:14px;color:var(--mute);margin:0 0 6px}
+input[type=text],input[type=password],textarea{width:100%;font:16px/1.6 inherit;font-family:inherit;color:var(--ink);background:var(--soft);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+textarea{min-height:110px;resize:vertical}
+input:focus-visible,textarea:focus-visible,button:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+button{font:inherit;min-height:44px;padding:8px 16px;border-radius:8px;border:1px solid var(--line);background:var(--bg);color:var(--ink);cursor:pointer}
+button.go{background:var(--ink);color:var(--bg);border-color:var(--ink);font-weight:500}
+button:disabled{opacity:.45;cursor:not-allowed}
+.q .tag{font-size:13px;color:var(--blue);font-weight:500}
+.q p{margin:6px 0 0}
+pre.r{background:var(--term);color:var(--termink);border-radius:8px;padding:14px;font:13px/1.5 ui-monospace,Menlo,Consolas,monospace;margin:12px 0 0;overflow-x:auto}
+.chat{display:flex;flex-direction:column;min-height:480px}
+.log{flex:1;display:flex;flex-direction:column;gap:14px;padding:4px 0 16px}
+.msg{max-width:88%;padding:12px 14px;border-radius:10px;white-space:pre-wrap;overflow-wrap:anywhere}
+.msg.s{align-self:flex-end;background:var(--soft);border:1px solid var(--line)}
+.msg.b{align-self:flex-start;border-left:3px solid var(--blue);padding-left:14px;border-radius:0}
+.msg.t{align-self:stretch;max-width:none;border:1px dashed var(--blue)}
+.msg .who{display:block;font-size:13px;color:var(--mute);margin-bottom:2px}
+.composer{border-top:1px solid var(--line);padding-top:14px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-top:10px}
+.status{font-size:14px;color:var(--mute)}
+.warn{color:var(--red)}
+.meter{display:flex;gap:6px}.meter i{width:26px;height:6px;border-radius:3px;background:var(--line)}.meter i.on{background:var(--blue)}
+.score{margin-top:28px}
+.sc{display:grid;grid-template-columns:auto minmax(0,1fr);gap:24px;align-items:center}
+.big{font-family:"Noto Serif TC",serif;font-size:clamp(56px,9vw,84px);line-height:1;color:var(--red)}
+.big small{font-size:22px;color:var(--mute)}
+.lvl{font-size:20px;font-weight:700}
+.rub{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;margin-top:14px}
+.rub div{border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:14px}
+.rub div.on{border-color:var(--red);box-shadow:inset 0 0 0 1px var(--red)}
+.login{max-width:420px}
+[hidden]{display:none!important}
+.small{font-size:13px;color:var(--mute)}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 10px;border-bottom:1px solid var(--line);vertical-align:top}

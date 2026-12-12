@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>統計概念對話練習（研究版）</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="band"><div class="wrap">
+<h1>統計概念對話練習</h1>
+<p>生物統計與 R 應用｜先用自己的話解釋，AI 助教會追問最多三輪，但不會直接告訴你答案。最後有一題遷移題，並依 0–3 規準評分。作答紀錄保存在課程伺服器。</p>
+</div></header>
+
+<main class="band"><div class="wrap">
+<section class="panel login" id="loginBox" hidden aria-label="登入">
+  <h2>登入</h2>
+  <p class="small">測試階段使用開發用帳號（合成名單）。正式上課改用 NCU Portal 登入。</p>
+  <label class="f" for="login">帳號</label>
+  <input type="text" id="login" autocomplete="username">
+  <div style="height:12px"></div>
+  <label class="f" for="token">一次性密碼</label>
+  <input type="password" id="token" autocomplete="one-time-code">
+  <div class="row"><button class="go" id="doLogin">登入</button><span class="status" id="loginSt"></span></div>
+</section>
+
+<div id="app" hidden>
+<div class="row" style="justify-content:space-between;margin:0 0 16px">
+  <div class="row" style="margin:0" id="startRow"></div>
+  <button id="logout">登出</button>
+</div>
+<div class="grid">
+  <section class="panel q" id="qbox" aria-label="題目"><p class="small">選一題開始。</p></section>
+  <section class="panel chat" aria-label="對話">
+    <div class="row" style="margin:0 0 10px;justify-content:space-between">
+      <h2>對話</h2>
+      <div class="row" style="margin:0"><span class="status">追問輪數</span><div class="meter" id="meter"><i></i><i></i><i></i></div></div>
+    </div>
+    <div class="log" id="log" aria-live="polite"></div>
+    <div class="composer">
+      <label class="f" for="ans" id="anslab">你的解釋</label>
+      <textarea id="ans" disabled placeholder="用你自己的話寫，不需要背定義。"></textarea>
+      <div class="row"><button class="go" id="send" disabled>送出</button><span class="status" id="st"></span></div>
+    </div>
+  </section>
+</div>
+<section class="panel score" id="score" hidden aria-live="polite">
+  <div class="sc">
+    <div class="big" id="snum">–<small> / 3</small></div>
+    <div><div class="lvl" id="slvl"></div><p id="sjust" style="margin:6px 0 0"></p></div>
+  </div>
+  <div class="rub" id="rub"></div>
+</section>
+</div>
+</div></main>
+<script type="module" src="/app.js"></script>
+</body>
+</html>
