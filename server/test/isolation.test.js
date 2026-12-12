@@ -91,9 +91,18 @@ test('compose：兩個服務不同 UID、不同 sidecar 與 Docker 網路', () =
   assert.ok(!/admin_net/.test(block('ts-student')));
 });
 
-test('compose：記憶體上限合計不超過 1 GB', () => {
-  const total = [...yml.matchAll(/mem_limit:\s*(\d+)m/g)].reduce((a, m) => a + Number(m[1]), 0);
+test('compose：記憶體上限合計不超過 1 GB（backup 與 restore 不會同時執行，只算一個）', () => {
+  const mem = t => [...t.matchAll(/mem_limit:\s*(\d+)m/g)].reduce((a, m) => a + Number(m[1]), 0);
+  const total = mem(yml) - mem(block('restore'));
+  assert.ok(mem(block('restore')) > 0 && mem(block('restore')) <= mem(block('backup')));
   assert.ok(total <= 1024, `合計 ${total} MB`);
+});
+
+test('compose：restore 服務不掛任何資料卷、不連網路', () => {
+  const r = block('restore');
+  assert.ok(!/\/data\b|DATA_ROOT/.test(r), 'restore 不應掛資料卷');
+  assert.match(r, /network_mode:\s*none/);
+  assert.match(r, /\/backups:ro/);
 });
 
 test('compose：預設 cookie Secure；.env.example 沒有秘密、預設假模型與合成資料', () => {

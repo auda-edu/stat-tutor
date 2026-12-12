@@ -7,7 +7,7 @@
 #   主機不開任何埠（沒有 ports:）。
 # 隔離：學生端（ts-student + student-api）與管理端（ts-admin + admin）在不同 Docker 網路，學生容器連不到 admin。
 #   student-api 不掛 research、admin 資料夾；兩個服務用不同 UID，只共用 tutor 資料夾的群組。
-# 記憶體上限合計 1 GB：ts-student 128 + student-api 384 + ts-admin 128 + admin 256 + backup（需要時才跑）128 MB。
+# 記憶體上限合計 1 GB：ts-student 128 + student-api 384 + ts-admin 128 + admin 256 + backup 或 restore（需要時才跑，不同時）128 MB。
 # 不掛 Docker socket；應用容器根目錄唯讀、cap_drop ALL、no-new-privileges。
 name: stat-tutor
 
@@ -134,12 +134,31 @@ services:
       ADMIN_DB_PATH: /data/admin/admin.db
       BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
       DATA_CLASSIFICATION: ${DATA_CLASSIFICATION:-real}
-      RESTORE_GID: ${SHARED_GID:-10000}
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
       - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups
+    mem_limit: 128m
+
+  # 還原：只還原到 RESTORE_ROOT 底下的新目錄並驗證，不掛任何資料卷（碰不到使用中的資料）。
+  #   docker compose --profile tools run --rm restore /backups/snapshot-<時間>
+  # 切換由 ./restore-switch.sh 執行。RESTORE_ROOT 必須與 DATA_ROOT 在同一個檔案系統（切換用目錄 rename）。
+  restore:
+    <<: *app
+    restart: "no"
+    profiles: [tools]
+    network_mode: none
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
+    entrypoint: ["node", "--disable-warning=ExperimentalWarning", "scripts/restore.js"]
+    command: []
+    environment:
+      RESTORE_ROOT: /restore
+      RESTORE_GID: ${SHARED_GID:-10000}
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+    volumes:
+      - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups:ro
+      - ${RESTORE_ROOT:-/volume1/stat-tutor/restore}:/restore
     mem_limit: 128m
 
 networks:

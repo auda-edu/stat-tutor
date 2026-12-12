@@ -39,6 +39,7 @@ jobs:
           set_env DATA_ROOT "$D/data"
           set_env CONTENT_PATH "$D/content"
           set_env BACKUP_ROOT "$D/backups"
+          set_env RESTORE_ROOT "$D/restore"
           set_env TS_STATE_ROOT "$D/ts"
           # 正式範本先渲染一次（不帶 CI 覆寫）
           docker compose -f docker-compose.yml config -q
@@ -53,10 +54,10 @@ jobs:
       - name: 準備資料夾與權限（不同 UID、共用群組）
         run: |
           set -eu
-          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/ts/student $D/ts/admin $D/roster
+          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/restore $D/ts/student $D/ts/admin $D/roster
           sudo cp server/content.example/concepts.js $D/content/
           sudo chown 10001:10000 $D/data/tutor $D/roster && sudo chmod 2770 $D/data/tutor $D/roster
-          sudo chown 10002:10000 $D/data/research $D/data/admin $D/backups && sudo chmod 700 $D/data/research $D/data/admin $D/backups
+          sudo chown 10002:10000 $D/data/research $D/data/admin $D/backups $D/restore && sudo chmod 700 $D/data/research $D/data/admin $D/backups $D/restore
 
       - name: build 映像
         working-directory: deploy
@@ -106,40 +107,77 @@ jobs:
           echo "SNAP=$SNAP" >> "$GITHUB_ENV"
           sudo cat $D/backups/$SNAP/manifest.json
 
-      - name: 停機判斷：任一服務在跑都拒絕還原
+      - name: 還原到新目錄（服務照常執行、umask 022），不碰使用中的資料
         working-directory: deploy
         run: |
           set -eu
-          R="docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force"
-          if $R; then echo "兩個服務都在跑時不應還原"; exit 1; fi
-          docker compose $CF stop student-api
-          if $R; then echo "只有 admin 在跑時不應還原"; exit 1; fi
-          test ! -e $D/data/tutor/MAINTENANCE   # 拒絕後維護鎖已解除
-          docker compose $CF stop admin
+          # restore 服務沒有掛任何資料卷
+          docker compose $CF --profile tools config --format json | node -e 'const c=JSON.parse(require("fs").readFileSync(0)); const v=c.services.restore.volumes.map(x=>x.target).sort(); console.log(v); if (v.join()!=="/backups,/restore") process.exit(1)'
+          sudo find $D/data -path '*-wal' -prune -o -path '*-shm' -prune -o -printf '%P %u:%g %m\n' | sort > $RUNNER_TEMP/live-before.txt
+          OUT=$(docker compose $CF --profile tools run --rm -T --entrypoint sh restore -c "umask 022 && exec node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP")
+          echo "$OUT"
+          NAME=$(echo "$OUT" | head -1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+          test -n "$NAME"
+          echo "RESTORED=$D/restore/$NAME" >> "$GITHUB_ENV"
+          sudo find $D/data -path '*-wal' -prune -o -path '*-shm' -prune -o -printf '%P %u:%g %m\n' | sort > $RUNNER_TEMP/live-after.txt
+          diff $RUNNER_TEMP/live-before.txt $RUNNER_TEMP/live-after.txt   # 使用中的資料目錄：檔案、擁有者、權限都沒變
+          sudo sh -c "stat -c '%n %u:%g %a' $D/restore/$NAME $D/restore/$NAME/* $D/restore/$NAME/*/*"
+          for f in tutor/tutor.db research/research.db admin/admin.db; do
+            test "$(sudo stat -c '%g %a' $D/restore/$NAME/$f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }
+          done
+          test "$(sudo stat -c '%g %a' $D/restore/$NAME/tutor)" = "10000 2770"
+          test "$(sudo stat -c '%a' $D/restore/$NAME/research)" = "700"
+          sudo test -f $D/restore/$NAME/RESTORED.json
+          curl -fsS http://127.0.0.1:18787/api/health   # 服務沒有受影響
 
-      - name: 維護期間服務拒絕啟動
+      - name: 切換腳本：stop 無效、容器仍在執行 → 中止並保留維護鎖
         working-directory: deploy
         run: |
           set -eu
-          sudo install -o 10002 -g 10000 -m 660 /dev/null $D/data/tutor/MAINTENANCE
+          # 替身：stop 不做事（模擬容器停不下來），其餘指令都是真的 docker compose
+          printf '#!/bin/sh\n[ "$1" = stop ] && exit 0\nexec docker compose -f docker-compose.yml -f docker-compose.ci.yml "$@"\n' > $RUNNER_TEMP/dc-nostop
+          chmod +x $RUNNER_TEMP/dc-nostop
+          if sudo DOCKER_COMPOSE=$RUNNER_TEMP/dc-nostop ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch1.txt 2>&1; then cat $RUNNER_TEMP/switch1.txt; echo "應中止"; exit 1; fi
+          cat $RUNNER_TEMP/switch1.txt
+          grep -q "的狀態是 'running'" $RUNNER_TEMP/switch1.txt
+          test -e $D/data.MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE && sudo test -d $RESTORED
+          ls -d $D/data.before-* 2>/dev/null && { echo "不應換目錄"; exit 1; } || true
+          # 依手冊放棄這次切換
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/data.MAINTENANCE
+
+      - name: 切換腳本：容器狀態不明 → 中止；維護期間服務拒絕啟動；依手冊放棄
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF stop admin && docker compose $CF rm -f admin   # admin 沒有容器：狀態不明
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch2.txt 2>&1; then cat $RUNNER_TEMP/switch2.txt; echo "應中止"; exit 1; fi
+          cat $RUNNER_TEMP/switch2.txt
+          grep -q "找不到 admin 的容器（狀態不明）" $RUNNER_TEMP/switch2.txt
+          test -e $D/data.MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE
+          # 應用層維護鎖存在時，student-api 拒絕啟動
           docker compose $CF up -d --no-recreate student-api
           sleep 5
           docker compose $CF logs student-api | grep '"error":"maintenance"'
           if curl -fsS http://127.0.0.1:18787/api/health; then echo "維護期間不應啟動"; exit 1; fi
-          docker compose $CF stop student-api
-          sudo rm $D/data/tutor/MAINTENANCE
+          # 依手冊放棄：移除兩個維護鎖、重新啟動
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/data.MAINTENANCE
+          docker compose $CF up -d
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
 
-      - name: 停機還原（umask 022）、檢查權限、重啟後兩種 UID 新寫入
+      - name: 切換成功：停機、確認 exited、換目錄、啟動、兩種 UID 寫入探測，之後新登入與新作答
         working-directory: deploy
         run: |
           set -eu
-          docker compose $CF --profile tools run --rm -T backup sh -c "umask 022 && exec node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force"
-          sudo stat -c '%n %u:%g %a' $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db
+          sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED
+          test ! -e $D/data.MAINTENANCE
+          OLD=$(ls -d $D/data.before-*)
+          sudo test -e $OLD/tutor/MAINTENANCE && sudo test -f $D/data/RESTORED.json && sudo test ! -e $RESTORED
+          sudo sh -c "stat -c '%n %u:%g %a' $D/data $D/data/* $D/data/*/*"
           for f in $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db; do
             test "$(sudo stat -c '%g %a' $f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }
           done
-          test ! -e $D/data/tutor/MAINTENANCE
-          docker compose $CF up -d
           wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
           wait_ok http://127.0.0.1:18787/api/health
           wait_ok http://127.0.0.1:18788/admin/api/health

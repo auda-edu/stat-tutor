@@ -25,6 +25,7 @@
 | ts-admin | （tailscale 映像） | `TS_STATE_ROOT/admin` | 128 MB |
 | admin | `ADMIN_UID:SHARED_GID`（10002:10000） | `data/tutor`（程式唯讀開啟）、`data/research`、`data/admin` | 256 MB |
 | backup（需要時 `run`） | `ADMIN_UID:SHARED_GID` | 上面三個資料夾、`backups` | 128 MB |
+| restore（需要時 `run`） | `ADMIN_UID:SHARED_GID` | `backups`（唯讀）、`restore`；**不掛任何資料卷** | 128 MB（不與 backup 同時） |
 
 合計 1 GB。student-api **不掛** `data/research`、`data/admin`（CI 在容器內檢查）。不掛 Docker socket；應用容器根目錄唯讀、`cap_drop: ALL`、`no-new-privileges`。映像基底固定版本與 digest。
 
@@ -41,10 +42,10 @@ cd /volume1/stat-tutor && git clone https://github.com/auda-edu/stat-tutor.git a
 cd app && git checkout <要部署的 commit>
 
 # 2. 資料夾與權限
-sudo mkdir -p /volume1/stat-tutor/{data/tutor,data/research,data/admin,content,backups,tailscale/student,tailscale/admin}
+sudo mkdir -p /volume1/stat-tutor/{data/tutor,data/research,data/admin,content,backups,restore,tailscale/student,tailscale/admin}
 sudo chown 10001:10000 /volume1/stat-tutor/data/tutor && sudo chmod 2770 /volume1/stat-tutor/data/tutor
-sudo chown 10002:10000 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups
-sudo chmod 700 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups
+sudo chown 10002:10000 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups /volume1/stat-tutor/restore
+sudo chmod 700 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups /volume1/stat-tutor/restore
 sudo chmod 700 /volume1/stat-tutor/tailscale
 
 # 3. 教材（不進 git）
@@ -102,44 +103,71 @@ E2E_TEACHER=teacher1:<密碼> E2E_RA=ra1:<密碼> node scripts/e2e-check.js --ro
 ```sh
 # 備份：三庫同時上寫入鎖取一致快照（輸出含持鎖時間 lock_held_ms），gzip；
 # DATA_CLASSIFICATION=real 時必須有 BACKUP_PASSPHRASE，否則拒絕；保留 30 天
-sudo docker compose --profile tools run --rm backup
-# 排程：NAS 的 cron 每天 03:00 執行上面這行
-
-# 還原：student-api 與 admin 都要停止（只停一個會被拒絕）
-sudo docker compose stop student-api admin
-sudo docker compose --profile tools run --rm backup node scripts/restore.js /backups/snapshot-<時間> --force
-sudo docker compose up -d
+sudo ./backup-cron.sh
+# 排程：NAS 的 cron 每天 03:00 執行（還原切換進行中或未完成時會略過）
+#   0 3 * * * cd /volume1/stat-tutor/app/deploy && ./backup-cron.sh >> /volume1/stat-tutor/backup.log 2>&1
 ```
 
-還原的步驟：
-1. 在 `data/tutor/MAINTENANCE` 建立維護鎖。鎖存在時，student-api 與 admin 都拒絕啟動（取得租約前後各檢查一次）。
-2. 讀兩個資料庫的租約，確認 student-api 與 admin 都已停止。**狀態讀不到或讀取出錯，一律停止操作。**
-3. 解密、解壓到各資料夾內的新目錄 `restore-staging-<時間>/`，做 integrity_check、必要資料表、結構版本檢查；權限明確設為 0660、群組為 `SHARED_GID`（不依賴 umask）。
-4. 切換前再確認一次兩個服務都停止。
-5. 依序（research → admin → tutor）切換：原檔（主檔、`-wal`、`-shm`）逐一搬到 `pre-restore-<時間>/`，再把新檔放上。每一步都記在維護鎖的 `journal` 裡。
-6. 任何一步失敗就依 journal 反向復原：只把本次放上的新檔移回暫存目錄、只把已移出的原檔搬回，**不刪除任何沒動過的原檔（包括 WAL）**。確實復原後才回報「已恢復原狀」並解除維護鎖。
-7. 成功後解除維護鎖；原檔保留在 `pre-restore-<時間>/`，確認無誤後可以手動刪除。
+還原分成兩段，第一段完全不碰使用中的資料，第二段才換目錄。
+
+### 第一段：還原到新目錄並驗證（服務照常執行）
+
+```sh
+sudo docker compose --profile tools run --rm restore /backups/snapshot-<時間>
+# 輸出：{"restored_to":"/restore/restored-<時間>","name":"restored-<時間>",...}
+```
+
+- `restore` 服務只掛 `backups`（唯讀）與 `RESTORE_ROOT`（預設 `/volume1/stat-tutor/restore`），**沒有任何資料卷**，碰不到使用中的資料。程式本身也會拒絕與資料目錄重疊的輸出位置，且輸出目錄必須是新的。
+- 做的事：manifest 完整、校驗碼、解密、integrity_check、必要資料表、結構版本；目錄結構與 `DATA_ROOT` 相同（`tutor/`、`research/`、`admin/`），權限明確設定（不依賴 umask）：
+  - 還原目錄本身 750、`tutor/` 2770、`research/`、`admin/` 700，群組都是 `SHARED_GID`
+  - 三個資料庫檔 660、群組 `SHARED_GID`
+- 全部通過才寫 `RESTORED.json`（切換腳本只接受有這個檔的目錄）。任何一步失敗就刪掉本次新建的目錄。
+- `RESTORE_ROOT` 必須與 `DATA_ROOT` 在**同一個檔案系統**（切換用目錄 rename；切換腳本會檢查）。
+
+### 第二段：切換（`restore-switch.sh`）
+
+```sh
+cd deploy
+sudo ./restore-switch.sh /volume1/stat-tutor/restore/restored-<時間>
+```
+
+以 **Docker 的容器狀態**判斷服務是否停止，不看應用層租約。步驟：
+
+1. 預檢（不做任何變動）：還原目錄有 `RESTORED.json` 與三個資料庫、與 `DATA_ROOT` 在同一個檔案系統、沒有未完成的切換。
+2. 建立部署層維護鎖 `<DATA_ROOT>.MAINTENANCE`（例如 `/volume1/stat-tutor/data.MAINTENANCE`，放在資料目錄旁邊，換目錄後仍在）。內容記錄目前階段 `phase=`。存在期間排程備份會略過、再次執行切換會被拒絕。
+3. 在現行資料寫入應用層維護鎖 `data/tutor/MAINTENANCE`：服務若被意外啟動會拒絕啟動，備份也會拒絕。換下後這個鎖留在舊目錄，舊資料不會被誤用。
+4. `docker compose stop student-api admin`；有備份容器正在執行就中止。
+5. 用 `docker compose ps -a -q` 與 `docker inspect` 確認兩個容器都是 `exited`。查不到、找不到容器、或任何其他狀態，一律中止。
+6. 目錄 rename：`data` → `data.before-<時間>`，`restored-<時間>` → `data`。
+7. `docker compose up -d student-api admin`，在容器內做健康檢查，再在兩個容器內各跑一次寫入探測（`scripts/write-probe.js`，以各自的 UID 對 tutor.db／research.db、admin.db 寫入一筆不改變資料的交易）。
+8. 全部通過才刪除 `<DATA_ROOT>.MAINTENANCE`。舊目錄 `data.before-<時間>` 保留，人工確認無誤後再刪。
+
+任何一步失敗：**不解除維護鎖**，以非零結束，並印出停在哪一步、`DATA_ROOT`／舊目錄／還原目錄各自目前是什麼、兩個容器的狀態，以及對應的人工復原指令。第 7 步失敗時會先嘗試停止服務。
 
 還原後須重套撤回清單（撤回流程在第 2 階段實作）。
 
-### 還原中斷時的人工復原
+### 還原切換失敗時的人工復原
 
-如果 `restore.js` 回報「復原未完成」，或程序在切換途中被中止（例如斷電、`docker kill`），`data/tutor/MAINTENANCE` 會留著，兩個服務都無法啟動。這時：
+`restore-switch.sh` 失敗時印出的「目前狀態」就是依據；也可以自己看 `<DATA_ROOT>.MAINTENANCE` 的 `phase=`，以及三個目錄是否存在（還原資料的目錄裡有 `RESTORED.json`）。原則：
 
-1. **不要啟動服務**，也不要刪掉 MAINTENANCE。先備份目前三個資料夾的完整狀態（`cp -a`）。
-2. 讀 `data/tutor/MAINTENANCE`（JSON）：`status` 是目前階段，`journal` 依序列出每一步：
-   - `{"op":"moved","from":原位置,"to":pre-restore 內的位置}`：原檔已搬開
-   - `{"op":"placed","path":正式位置,"staged":暫存位置}`：新檔已放上
-   - 有 `"undone": true` 的步驟表示自動復原已經做完那一步
-3. 要回到還原前：依 journal **反向**處理沒有 `undone` 的步驟——`placed` 把正式位置的檔案移回 `staged`；`moved` 把 `to` 移回 `from`。同一個資料庫的主檔、`-wal`、`-shm` 必須一起回到原位，不能只搬主檔。
-4. 要改成完成還原：確認三個資料庫的正式位置都是新檔，且舊的 `-wal`、`-shm` 都不在正式位置旁邊（舊 WAL 配新主檔會損壞資料）。
-5. 確認後刪除 `restore-staging-*`（若已不需要）與 MAINTENANCE，再 `docker compose up -d`。
+- **先不要啟動服務**，也不要刪任何目錄。兩份資料（舊目錄與還原目錄）都是完整的，只是位置不同；切換從頭到尾只做目錄 rename，不刪除、不覆寫任何資料庫檔。
+- 停在 `precheck`：沒有任何變動。
+- 停在 `lock`、`app-lock`、`stop`、`verify-stopped`、或 `rename-old` 且 `DATA_ROOT` 仍存在：資料目錄沒有換過。要放棄：刪除 `data/tutor/MAINTENANCE` 與 `<DATA_ROOT>.MAINTENANCE`，`docker compose up -d`。要重試：確認兩個容器都已停止，刪除 `<DATA_ROOT>.MAINTENANCE`（`data/tutor/MAINTENANCE` 留著無妨）後重新執行。
+- 停在 `rename-new`（`DATA_ROOT` 不存在，舊資料在 `data.before-<時間>`）：
+  - 回到還原前：`mv data.before-<時間> data`，再刪 `data/tutor/MAINTENANCE` 與 `<DATA_ROOT>.MAINTENANCE`，`docker compose up -d`。
+  - 或完成切換：`mv restore/restored-<時間> data`，`docker compose up -d`，自己做健康檢查與一次新寫入，再刪 `<DATA_ROOT>.MAINTENANCE`。
+  - 若 `DATA_ROOT` 被建立成空目錄（有人在這期間啟動了容器，Docker 會自動建立掛載點），先 `docker compose stop`、確認那是空目錄後移開，再做上面的動作。
+- 停在 `start`、`health`、`write-probe`（`DATA_ROOT` 已是還原資料）：用 `docker compose logs student-api admin` 找原因。要回到還原前：`docker compose stop student-api admin`，確認都是 exited，`mv data restore/restored-<時間>`、`mv data.before-<時間> data`，刪 `data/tutor/MAINTENANCE`，`docker compose up -d`，確認舊資料正常後再刪 `<DATA_ROOT>.MAINTENANCE`。
 
-限制：journal 在每次搬移**之後**才寫入，程序若剛好在搬移與寫 journal 之間被中止，最後一步可能沒有記錄。請比對各資料夾的實際內容（正式位置、`pre-restore-*`、`restore-staging-*`）。`-shm` 只是共享記憶體索引，可以刪除重建；`-wal` 不可刪除，裡面可能有尚未寫回主檔的交易。
+限制：
+
+- 兩次 rename 不是單一原子操作。中間被中止（斷電、`kill`）時會停在 `rename-new` 的狀態，`DATA_ROOT` 暫時不存在，依上面處理。
+- 第 7 步啟動後服務就對 tailnet 開放。若健康檢查通過、寫入探測才失敗，這段期間使用者的寫入只存在還原資料那一份；回到還原前就看不到這些寫入。
+- 部署層維護鎖只有本腳本與 `backup-cron.sh` 會看。手動執行 `docker compose up` 不會被它擋住；應用層的 `data/tutor/MAINTENANCE` 才會讓服務拒絕啟動。
 
 ## 單實例
 
-student-api 與 admin 各只能跑一個實例（tutor.db、admin.db 內的租約）。取得租約與啟動清理在同一交易；student-api 在每次預留與提交時核對租約仍屬於自己，被接手的舊實例無法寫入。保證範圍是**受控的單一容器**：不要 `docker compose up --scale student-api=2`。容器當掉後，最多等租約過期（`LEASE_MS`，預設 30 秒）才會重新啟動成功，Docker 會自動重試。心跳遇到寫入競爭只記錄 `heartbeat_busy`，不會退出。
+student-api 與 admin 各只能跑一個實例（tutor.db、admin.db 內的租約）。租約只用來在啟動時防止雙實例，**不用來判斷能否還原**：還原切換以 Docker 的容器狀態為準（見上）。取得租約與啟動清理在同一交易；student-api 在每次預留與提交時核對租約仍屬於自己，被接手的舊實例無法寫入。保證範圍是**受控的單一容器**：不要 `docker compose up --scale student-api=2`。容器當掉後，最多等租約過期（`LEASE_MS`，預設 30 秒）才會重新啟動成功，Docker 會自動重試。心跳遇到寫入競爭只記錄 `heartbeat_busy`，不會退出。
 
 ## 舊資料卷
 
@@ -157,11 +185,11 @@ student-api 與 admin 各只能跑一個實例（tutor.db、admin.db 內的租�
 | 4 | cookie 只屬於自己的主機 | 瀏覽器開發者工具：`stat-tutor` 只有 `__Host-st_session`，`stat-tutor-admin` 只有 `__Host-st_admin`；兩者都有 Secure、HttpOnly、SameSite=Lax，沒有 Domain | |
 | 5 | 登出失效 | 登出後用舊 cookie 重送 `/api/me`、`/admin/api/me` 都是 401；改密碼或停權後舊 session 失效 | |
 | 6 | 解鎖前後匯出矩陣 | 教師、研究助理各試 progress／consent／codes／export／audit／unlock，對照 `server/README.md` 的出口表；解鎖前 export 403、解鎖後 200 | |
-| 7 | 檔案 owner／GID／mode | `ls -ln data/*`：tutor 資料夾 10001:10000 2770、檔案 660；research、admin、backups 10002 700 | |
+| 7 | 檔案 owner／GID／mode | `ls -ln data/*`：tutor 資料夾 10001:10000 2770、檔案 660；research、admin、backups、restore 10002 700。還原切換後：`data` 750、tutor 2770、research／admin 700，群組 10000，資料庫檔 660 | |
 | 8 | 主機沒有公開埠 | `docker compose ps` 沒有 Ports；`ss -ltnp` 沒有 8787／8788；從 NAS 公網 IP 掃不到 | |
-| 9 | 一次排程備份 | cron 跑一次，記錄 `lock_held_ms`、耗時、檔案大小；manifest 的 encrypted／data_class 正確 | |
-| 10 | 停機三庫還原 | 停 student-api 與 admin → restore → 只停一個時會被拒絕；記錄耗時 | |
-| 11 | 還原後兩種 UID 新寫入 | 還原後啟動：新學生登入並完成一輪作答（student UID 寫 tutor.db）；教職員登入、研究助理匯入一筆同意（admin UID 寫 admin.db、research.db）；`scripts/e2e-check.js --post-restore` | |
+| 9 | 一次排程備份 | `backup-cron.sh` 由 cron 跑一次，記錄 `lock_held_ms`、耗時、檔案大小；manifest 的 encrypted／data_class 正確 | |
+| 10 | 三庫還原與切換 | `run --rm restore` 還原到新目錄（服務照常、`data` 不變）→ `restore-switch.sh` 切換；記錄兩段各自的耗時與停機時間 | |
+| 11 | 還原後兩種 UID 新寫入 | 切換腳本的寫入探測通過；另外手動：新學生登入並完成一輪作答（student UID 寫 tutor.db）；教職員登入、研究助理匯入一筆同意（admin UID 寫 admin.db、research.db）；`scripts/e2e-check.js --post-restore` | |
 | 12 | 耗時與 NAS 負載 | 記錄部署、備份、還原耗時；`docker stats` 的記憶體（合計 ≤ 1 GB）與 CPU；NAS 既有服務是否受影響 | |
 
 ## 更新
