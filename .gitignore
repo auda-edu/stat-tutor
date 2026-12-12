@@ -15,3 +15,12 @@ node_modules/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# stat-tutor 伺服器：資料、教材、名單與備份都不進 git
+server/data/
+server/content/
+server/roster-out/
+server/backups/
+*.db
+*.db-wal
+*.db-shm
