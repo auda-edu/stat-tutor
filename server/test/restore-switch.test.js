@@ -224,32 +224,78 @@ test('up.sh：部署維護鎖存在（切換中或未完成）時拒絕，不呼
   assert.match(r.calls, /run --rm -T backup node .*init-db\.js[\s\S]*compose up -d/);
 });
 
-test('互斥鎖：另一個部署操作進行中時 up.sh 與還原切換都拒絕；持有程序已不存在的殘留鎖自動清除', { skip }, async () => {
+const DEPLOY = fwd(path.join(ROOT, '..', 'deploy'));
+// 非同步執行一段載入 ops-lock.sh 的 bash；回傳 { code, out }
+const bashAsync = async (script, env) => {
+  const { spawn } = await import('node:child_process');
+  return new Promise(res => {
+    const p = spawn(BASH, ['-c', `cd '${DEPLOY}' && . ./ops-lock.sh && ${script}`], { env: { ...process.env, ...env } });
+    let out = ''; p.stdout.on('data', d => out += d); p.stderr.on('data', d => out += d);
+    p.on('exit', code => res({ code, out }));
+  });
+};
+
+test('互斥鎖：另一個部署操作進行中時 up.sh 與還原切換都拒絕', { skip }, async () => {
   const s = setup();
   const { spawn } = await import('node:child_process');
-  const holder = spawn(BASH, ['-c', `cd '${fwd(path.join(ROOT, '..', 'deploy'))}' && . ./ops-lock.sh && ops_acquire test-holder && echo held && sleep 20`],
+  const holder = spawn(BASH, ['-c', `cd '${DEPLOY}' && . ./ops-lock.sh && ops_acquire test-holder && echo held && sleep 20`],
     { env: { ...process.env, LOCK_ROOT: s.lockRoot } });
   await new Promise((res, rej) => { holder.stdout.on('data', d => String(d).includes('held') && res()); holder.once('exit', () => rej(new Error('holder exited'))); });
   try {
     let r = runDeploy(s, 'up.sh');
     assert.equal(r.status, 1, r.out);
-    assert.match(r.out, /另一個部署操作正在進行.*test-holder/);
+    assert.match(r.out, /另一個部署操作正在進行[\s\S]*op=test-holder/);
+    assert.doesNotMatch(r.out, /token=/, '不印出 token');
     r = run(s);
     assert.equal(r.status, 1, r.out);
     assert.match(r.out, /互斥鎖/);
     assert.ok(!fs.existsSync(s.lock), '取不到互斥鎖時不應建立維護鎖');
     assertNotSwitched(s);
+    assert.ok(fs.existsSync(`${s.lockRoot}/ops.lock.d/owner`), '被拒的程序離開時不應釋放別人的鎖');
   } finally {
     const exited = new Promise(res => holder.once('exit', res));
     holder.kill();
-    await exited;   // 等持有者結束（它的 EXIT trap 會移除鎖）再做殘留測試
+    await exited;
   }
-  // 殘留：持有程序已不存在
-  fs.rmSync(`${s.lockRoot}/ops.lock.d`, { recursive: true, force: true });
-  fs.mkdirSync(`${s.lockRoot}/ops.lock.d`);
-  fs.writeFileSync(`${s.lockRoot}/ops.lock.d/owner`, 'pid=999999\nop=up\n');
+});
+
+test('殘留鎖：不自動清除；兩個並行呼叫都被拒，鎖原封不動並印出持有者與人工處理步驟', { skip }, async () => {
+  const s = setup();
+  const ops = `${s.lockRoot}/ops.lock.d`;
+  fs.mkdirSync(ops);
+  const owner = 'token=stale-token\npid=999999\nop=up\nat=2026-12-01T00:00:00Z\n';
+  fs.writeFileSync(`${ops}/owner`, owner);
+  const env = { LOCK_ROOT: s.lockRoot };
+  const rs = await Promise.all([1, 2].map(() => bashAsync('ops_acquire t && echo GOT', env)));
+  for (const r of rs) {
+    assert.notEqual(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /GOT/);
+    assert.match(r.out, /pid=999999/); assert.match(r.out, /op=up/); assert.match(r.out, /at=2026-12-01T00:00:00Z/);
+    assert.match(r.out, /手動移除殘留的操作鎖/);
+  }
+  assert.equal(fs.readFileSync(`${ops}/owner`, 'utf8'), owner, '殘留鎖不可被改動或接管');
   const r = runDeploy(s, 'up.sh');
-  assert.equal(r.status, 0, r.out);
-  assert.match(r.out, /清除殘留的操作鎖/);
-  assert.ok(!fs.existsSync(`${s.lockRoot}/ops.lock.d`));
+  assert.equal(r.status, 1, r.out);
+  assert.doesNotMatch(r.calls, /compose up/);
+});
+
+test('無鎖時並行呼叫最多一個進入；釋放只刪自己的鎖（token 不符就不動並警告）', { skip }, async () => {
+  const s = setup();
+  const env = { LOCK_ROOT: s.lockRoot };
+  const ops = `${s.lockRoot}/ops.lock.d`;
+  for (let round = 0; round < 3; round++) {
+    const rs = await Promise.all(Array.from({ length: 6 }, () => bashAsync('ops_acquire race && echo GOT && sleep 3', env)));
+    const got = rs.filter(r => /GOT/.test(r.out)).length;
+    assert.equal(got, 1, rs.map(r => r.out).join('\n---\n'));
+    assert.ok(!fs.existsSync(ops), '持有者結束後鎖應釋放');
+  }
+  // 持有者的鎖被換成別人的（例如人工移除後他人取得）：原持有者離開時不刪除，並警告
+  const r = await bashAsync(`ops_acquire a && printf 'token=other\\npid=1\\nop=b\\n' > "$OPS/owner" && echo swapped`, env);
+  assert.match(r.out, /swapped/);
+  assert.match(r.out, /token 與本程序不符/);
+  assert.equal(fs.readFileSync(`${ops}/owner`, 'utf8'), 'token=other\npid=1\nop=b\n');
+  // 沒持有鎖的程序呼叫 ops_release 也不會刪除
+  const r2 = await bashAsync('ops_release; echo done', env);
+  assert.match(r2.out, /done/);
+  assert.ok(fs.existsSync(`${ops}/owner`));
 });

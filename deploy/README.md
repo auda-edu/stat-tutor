@@ -207,10 +207,22 @@ cd deploy && sudo docker compose build && sudo ./up.sh
 
 | 鎖 | 用途 | 誰遵守 |
 |---|---|---|
-| `lock/ops.lock.d` | 互斥：同一時間只有一個 `up.sh`、`backup-cron.sh` 或 `restore-switch.sh` 在執行。持有程序已不存在時自動清除 | 三支腳本 |
+| `lock/ops.lock.d` | 互斥：同一時間只有一個 `up.sh`、`backup-cron.sh` 或 `restore-switch.sh` 在執行。以 `mkdir` 原子取得；**已存在就一律拒絕，不自動清除殘留鎖**。取得時寫入隨機 token，結束時只有 token 相符才刪除，不相符就不動並警告 | 三支腳本 |
 | `lock/MAINTENANCE` | 部署維護鎖：還原切換進行中或未完成 | 三支腳本都拒絕；這個資料夾以唯讀掛進 student-api、admin、backup（`/lock`），服務啟動時拒絕（`"error":"maintenance"`），**執行中的服務對健康檢查以外的請求一律回 503**，backup.js 拒絕備份 |
 
 - `sudo ./up.sh [--build]`：取代直接 `docker compose up -d`（其餘參數原樣交給 compose）。`--init` 只在首次部署用，先建立三個空資料庫（`scripts/init-db.js`；只有部分存在時拒絕）。
 - 服務設定 `REQUIRE_DATA=true`：資料庫不存在就拒絕啟動（`"error":"data_missing"`），不會自動建立空庫。資料卷沒掛上、或資料目錄在切換途中被 Docker 建成空目錄時，服務不會在空資料上開張。
 - 直接 `docker compose up` 不受支援；即使有人這麼做，維護鎖存在時服務本身仍會拒絕啟動。
+
+### 手動移除殘留的操作鎖
+
+腳本被強制中止（`kill -9`、斷電）時，`lock/ops.lock.d` 會留下來，之後三支腳本都會拒絕並印出持有者的 `op`、`pid`、`at`（建立時間）。腳本不會自動清除：判斷持有者是否還活著的動作與刪除無法原子完成，自動接管可能讓兩個操作同時進行。人工處理：
+
+1. 看印出的 `op`、`pid`、`at`（或 `cat lock/ops.lock.d/owner`）。
+2. 確認沒有任何部署操作在執行：
+   - `ps -p <pid>` 沒有這個程序；`ps aux | grep -E 'up.sh|backup-cron.sh|restore-switch.sh'` 沒有結果
+   - `docker ps --filter label=com.docker.compose.project=stat-tutor` 沒有 `backup`、`restore` 的 run 容器
+   - cron 的備份此刻不在執行（看 `backup.log` 最後一筆）
+3. 若 `lock/MAINTENANCE` 也存在，代表還原切換沒完成：先依「還原切換失敗時的人工復原」處理，不要只刪操作鎖。
+4. 確認後才 `sudo rm -rf /volume1/stat-tutor/lock/ops.lock.d`，再重新執行原本的指令。
 ```
