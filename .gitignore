@@ -1,0 +1,17 @@
+# Cloudflare Wrangler 本機狀態與 secret
+worker/.wrangler/
+.wrangler/
+.dev.vars
+.dev.vars.*
+
+# 環境變數檔
+.env
+.env.*
+
+# Node 套件
+node_modules/
+
+# 作業系統產生的檔案
+.DS_Store
+Thumbs.db
+desktop.ini
