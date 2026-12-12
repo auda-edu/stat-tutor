@@ -22,9 +22,9 @@ jobs:
     name: docker compose（容器內）
     runs-on: ubuntu-latest
     env:
-      D: ${{ runner.temp }}/st
       CF: -f docker-compose.yml -f docker-compose.ci.yml
     steps:
+      - run: echo "D=$RUNNER_TEMP/st" >> "$GITHUB_ENV"
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '24.15.0' }
