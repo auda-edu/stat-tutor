@@ -229,7 +229,7 @@ test('互斥鎖：另一個部署操作進行中時 up.sh 與還原切換都拒�
   const { spawn } = await import('node:child_process');
   const holder = spawn(BASH, ['-c', `cd '${fwd(path.join(ROOT, '..', 'deploy'))}' && . ./ops-lock.sh && ops_acquire test-holder && echo held && sleep 20`],
     { env: { ...process.env, LOCK_ROOT: s.lockRoot } });
-  await new Promise((res, rej) => { holder.stdout.on('data', d => String(d).includes('held') && res()); holder.on('exit', () => rej(new Error('holder exited'))); });
+  await new Promise((res, rej) => { holder.stdout.on('data', d => String(d).includes('held') && res()); holder.once('exit', () => rej(new Error('holder exited'))); });
   try {
     let r = runDeploy(s, 'up.sh');
     assert.equal(r.status, 1, r.out);
@@ -239,7 +239,11 @@ test('互斥鎖：另一個部署操作進行中時 up.sh 與還原切換都拒�
     assert.match(r.out, /互斥鎖/);
     assert.ok(!fs.existsSync(s.lock), '取不到互斥鎖時不應建立維護鎖');
     assertNotSwitched(s);
-  } finally { holder.kill(); }
+  } finally {
+    const exited = new Promise(res => holder.once('exit', res));
+    holder.kill();
+    await exited;   // 等持有者結束（它的 EXIT trap 會移除鎖）再做殘留測試
+  }
   // 殘留：持有程序已不存在
   fs.rmSync(`${s.lockRoot}/ops.lock.d`, { recursive: true, force: true });
   fs.mkdirSync(`${s.lockRoot}/ops.lock.d`);
