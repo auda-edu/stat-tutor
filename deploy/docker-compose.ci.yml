@@ -1,0 +1,11 @@
+# 只給 CI 用：沒有 Tailscale auth key，用 busybox 取代 sidecar（只提供網路命名空間），
+# 並把服務埠發佈到 runner 的 127.0.0.1，讓 e2e 檢查可以從主機連線（此時 COOKIE_SECURE=false、bind 0.0.0.0）。
+services:
+  ts-student:
+    image: busybox:1.37
+    entrypoint: ["sleep", "infinity"]
+    ports: ["127.0.0.1:18787:8787"]
+  ts-admin:
+    image: busybox:1.37
+    entrypoint: ["sleep", "infinity"]
+    ports: ["127.0.0.1:18788:8788"]

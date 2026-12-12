@@ -31,6 +31,7 @@ export function loadStudentConfig() {
     modelTimeoutMs: int('MODEL_TIMEOUT_MS', 30000),
     pendingGraceMs: int('PENDING_GRACE_MS', 15000),
     dailyLimitPerStudent: int('DAILY_LIMIT_PER_STUDENT', 200),
+    leaseMs: int('LEASE_MS', 30000),
     // 每百萬 token 單價（美元），只用來記錄估算費用；以官方價目為準設定
     price: {
       input: Number(env('PRICE_INPUT_PER_MTOK', '0')),

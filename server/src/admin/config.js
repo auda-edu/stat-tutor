@@ -8,7 +8,7 @@ export function loadAdminConfig() {
     ...common(),
     role: 'admin',
     researchDbPath: env('RESEARCH_DB_PATH', path.join(dataDir, 'research', 'research.db')),
-    // 設計上只綁 Tailscale 介面（例如 100.x.y.z）；預設只綁本機
+    adminDbPath: env('ADMIN_DB_PATH', path.join(dataDir, 'admin', 'admin.db')),
     host: env('ADMIN_BIND', '127.0.0.1'),
     port: int('ADMIN_PORT', 8788),
     researchEnabled: bool('RESEARCH_ENABLED', false),

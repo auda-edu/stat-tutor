@@ -1,113 +1,213 @@
+// 冪等、attempt、輪次版本與並行（確定性：用 gated 假模型手動控制完成順序）
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { studentEnv, loginStudent, rid } from './helpers.js';
-import { TutorEngine } from '../src/core/engine.js';
+import { studentEnv, rid, Tab, client, makeStudentApp } from './helpers.js';
+import { openTutorDb } from '../src/db/tutor.js';
+import { FakeModel } from '../src/core/model.js';
+import { acquireLease, LeaseHeldError, releaseLease } from '../src/core/lease.js';
 
 const VAGUE = 'p 值就是兩組沒有差異的機率。';
+const GOOD = '在虛無假設為真的前提下，因抽樣變異得到一樣極端或更極端資料的機率。';
 
-async function begin(env) {
-  const c = await loginStudent(env);
-  const s = (await c.post('/api/sessions', { concept: 'p', mode: 'pre' })).json.session;
-  return { c, s, url: `/api/sessions/${s.session_id}/answer` };
+// 只存一組有效回合：每個輪次版本恰好一個學生回合，且版本連續
+function assertSingleTrack(db, sessionId) {
+  const rows = db.prepare("SELECT turn_version v FROM turns WHERE session_id = ? AND role = 'student' ORDER BY seq").all(sessionId).map(r => r.v);
+  rows.forEach((v, i) => assert.equal(v, i, `學生回合版本不連續：${rows}`));
+  const s = db.prepare('SELECT turn_version, rounds FROM sessions WHERE session_id = ?').get(sessionId);
+  assert.equal(s.turn_version, rows.length);
+  return rows.length;
 }
 
 test('同一 request_id 重送：回傳相同結果，模型只呼叫一次', async () => {
   const env = await studentEnv();
-  const { c, url } = await begin(env);
+  const tab = await Tab.open(env);
   const id = rid();
-  const a = await c.post(url, { request_id: id, text: VAGUE });
-  const b = await c.post(url, { request_id: id, text: VAGUE });
+  const a = await tab.answer(VAGUE, { id, version: 0 });
+  const b = await tab.answer(VAGUE, { id, version: 0 });
   assert.equal(a.status, 200); assert.equal(b.status, 200);
   assert.equal(b.json.replayed, true);
   assert.deepEqual(b.json.session.messages, a.json.session.messages);
   assert.equal(env.model.calls.length, 1);
-  assert.equal(env.db.prepare("SELECT COUNT(*) n FROM turns WHERE role = 'student'").get().n, 1);
+  assertSingleTrack(env.db, tab.view.session_id);
+});
+
+test('已完成的 request_id 先重播，再判斷版本（即使 session 已前進）', async () => {
+  const env = await studentEnv();
+  const tab = await Tab.open(env);
+  const id = rid();
+  await tab.answer(VAGUE, { id });
+  await tab.answer(VAGUE);           // session 已前進到版本 2
+  const replay = await tab.c.post(tab.url, { request_id: id, text: VAGUE, turn_version: 0 });
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.replayed, true);
+  assert.equal(replay.json.session.turn_version, 1);
 });
 
 test('同一 request_id 換了內容 → 409', async () => {
   const env = await studentEnv();
-  const { c, url } = await begin(env);
+  const tab = await Tab.open(env);
   const id = rid();
-  await c.post(url, { request_id: id, text: VAGUE });
-  const r = await c.post(url, { request_id: id, text: '不同的內容' });
-  assert.equal(r.status, 409);
+  await tab.answer(VAGUE, { id });
+  const r = await tab.c.post(tab.url, { request_id: id, text: '不同的內容', turn_version: 0 });
   assert.equal(r.json.error, 'request_id_reused');
 });
 
-test('同一 session 同時只允許一筆待完成請求', async () => {
-  const env = await studentEnv({}, { delayMs: 150 });
-  const { c, url } = await begin(env);
-  const id1 = rid();
-  const p1 = c.post(url, { request_id: id1, text: VAGUE });
-  await new Promise(r => setTimeout(r, 20));
-  const second = await c.post(url, { request_id: rid(), text: VAGUE });
-  assert.equal(second.status, 409);
-  assert.equal(second.json.error, 'busy');
-  assert.equal(second.json.pending_request_id, id1);
-  // 同一 id 在處理中重送 → 202 pending
-  const again = await c.post(url, { request_id: id1, text: VAGUE });
-  assert.equal(again.status, 202);
-  const first = await p1;
-  assert.equal(first.status, 200);
-  assert.equal(first.json.session.rounds, 1);
-  assert.equal(env.model.calls.length, 1);
+test('舊分頁送出的舊答案：版本衝突，不會算進下一輪或遷移題', async () => {
+  const env = await studentEnv();
+  const t1 = await Tab.open(env);
+  const t2 = new Tab(t1.c, { ...t1.view });       // 同一位學生的第二個分頁，停在版本 0
+  assert.equal((await t1.answer(GOOD)).status, 200);  // 進入遷移題，版本 1
+  assert.equal(t1.view.state, 'transfer');
+  const stale = await t2.answer(VAGUE);           // 舊分頁以版本 0 送出
+  assert.equal(stale.status, 409);
+  assert.equal(stale.json.error, 'version_conflict');
+  assert.equal(stale.json.turn_version, 1);
+  assert.equal((await t2.refresh()).state, 'transfer');
+  assert.equal(env.db.prepare('SELECT COUNT(*) n FROM grades').get().n, 0);
+  assertSingleTrack(env.db, t1.view.session_id);
 });
 
-test('模型失敗：不寫入回合，可用同一 request_id 重試', async () => {
-  const env = await studentEnv({}, { failTimes: 1 });
-  const { c, url } = await begin(env);
+test('跨分頁同時送出：第二筆 busy；第一筆完成後第二筆以舊版本重送 → 版本衝突', async () => {
+  const env = await studentEnv({}, { gated: true });
+  const t1 = await Tab.open(env);
+  const t2 = new Tab(t1.c, { ...t1.view });
+  const p1 = t1.answer(VAGUE);
+  await env.model.waitForCalls(1);
+  const busy = await t2.answer('另一個分頁的答案');
+  assert.equal(busy.status, 409);
+  assert.equal(busy.json.error, 'busy');
+  env.model.release();
+  assert.equal((await p1).status, 200);
+  const late = await t2.answer('另一個分頁的答案');
+  assert.equal(late.json.error, 'version_conflict');
+  assert.equal(assertSingleTrack(env.db, t1.view.session_id), 1);
+});
+
+test('同 ID 新舊 attempt：舊 attempt 過期被接手，舊結果晚回來一律丟棄', async () => {
+  const env = await studentEnv({}, { gated: true });
+  const tab = await Tab.open(env);
   const id = rid();
-  const a = await c.post(url, { request_id: id, text: VAGUE });
+  const pOld = tab.answer(VAGUE, { id, version: 0 });
+  await env.model.waitForCalls(1);
+  const oldAttempt = env.db.prepare('SELECT current_attempt_id a FROM requests WHERE request_id = ?').get(id).a;
+  env.db.prepare('UPDATE attempts SET expires_at = ? WHERE attempt_id = ?').run(Date.now() - 1, oldAttempt);
+  const pNew = tab.answer(VAGUE, { id, version: 0 });       // 同一 request_id 接手 → 新 attempt
+  await env.model.waitForCalls(2);
+  const newAttempt = env.db.prepare('SELECT current_attempt_id a FROM requests WHERE request_id = ?').get(id).a;
+  assert.notEqual(newAttempt, oldAttempt);
+  env.model.release(1);                                       // 新 attempt 先完成
+  const rNew = await pNew;
+  assert.equal(rNew.status, 200);
+  env.model.release(0);                                       // 舊 attempt 才回來
+  const rOld = await pOld;
+  assert.equal(rOld.status, 409);
+  assert.equal(rOld.json.error, 'superseded');
+  const statuses = Object.fromEntries(env.db.prepare('SELECT attempt_id, status FROM attempts').all().map(r => [r.attempt_id, r.status]));
+  assert.equal(statuses[oldAttempt], 'expired');
+  assert.equal(statuses[newAttempt], 'done');
+  assert.equal(env.db.prepare('SELECT status FROM api_calls WHERE attempt_id = ?').get(oldAttempt).status, 'discarded');
+  assert.equal(assertSingleTrack(env.db, tab.view.session_id), 1);
+});
+
+test('舊 attempt 先回來但已過期（尚未被接手）：丟棄並要求重送', async () => {
+  const env = await studentEnv({}, { gated: true });
+  const tab = await Tab.open(env);
+  const id = rid();
+  const p = tab.answer(VAGUE, { id });
+  await env.model.waitForCalls(1);
+  env.db.prepare("UPDATE attempts SET expires_at = ? WHERE status = 'pending'").run(Date.now() - 1);
+  env.model.release();
+  const r = await p;
+  assert.equal(r.status, 409);
+  assert.equal(r.json.error, 'attempt_expired');
+  assert.equal(assertSingleTrack(env.db, tab.view.session_id), 0);
+  env.model.gated = false;
+  assert.equal((await tab.answer(VAGUE, { id, version: 0 })).status, 200);
+});
+
+test('模型失敗：不寫入回合，可用同一 request_id 重試（新 attempt）', async () => {
+  const env = await studentEnv({}, { failTimes: 1 });
+  const tab = await Tab.open(env);
+  const id = rid();
+  const a = await tab.answer(VAGUE, { id });
   assert.equal(a.status, 502);
   assert.equal(a.json.retry, true);
-  assert.equal(env.db.prepare("SELECT COUNT(*) n FROM turns WHERE role = 'student'").get().n, 0);
-  const b = await c.post(url, { request_id: id, text: VAGUE });
+  const b = await tab.answer(VAGUE, { id });
   assert.equal(b.status, 200);
-  assert.equal(b.json.session.rounds, 1);
-  const calls = env.db.prepare('SELECT status FROM api_calls ORDER BY created_at').all().map(r => r.status);
-  assert.deepEqual(calls, ['upstream', 'ok']);
+  const calls = env.db.prepare('SELECT status, usage_known FROM api_calls ORDER BY created_at').all();
+  assert.deepEqual(calls.map(c => c.status), ['upstream', 'ok']);
+  assert.equal(calls[0].usage_known, 0);
+  assert.equal(env.db.prepare('SELECT COUNT(DISTINCT attempt_id) n FROM api_calls').get().n, 2);
+  assertSingleTrack(env.db, tab.view.session_id);
 });
 
-test('模型逾時：回 504，pending 釋放，可重送', async () => {
+test('模型逾時：回 504，用量記為未知（NULL），不記成 0', async () => {
   const env = await studentEnv({ modelTimeoutMs: 80 }, { hang: true });
-  const { c, url } = await begin(env);
-  const r = await c.post(url, { request_id: rid(), text: VAGUE });
+  const tab = await Tab.open(env);
+  const r = await tab.answer(VAGUE);
   assert.equal(r.status, 504);
-  assert.equal(r.json.error, 'timeout');
+  const call = env.db.prepare('SELECT usage_known, input_tokens, output_tokens, cost, status FROM api_calls').get();
+  assert.deepEqual({ ...call }, { usage_known: 0, input_tokens: null, output_tokens: null, cost: null, status: 'timeout' });
   env.model.hang = false;
-  const ok = await c.post(url, { request_id: rid(), text: VAGUE });
-  assert.equal(ok.status, 200);
+  assert.equal((await tab.answer(VAGUE)).status, 200);
 });
 
-test('pending 過期（例如程序卡住）後可由新請求接手；舊請求回來時被丟棄', async () => {
-  const env = await studentEnv({ modelTimeoutMs: 1000, pendingGraceMs: 0 }, { delayMs: 300 });
-  const { c, s, url } = await begin(env);
-  const id1 = rid();
-  const p1 = c.post(url, { request_id: id1, text: VAGUE });
-  await new Promise(r => setTimeout(r, 30));
-  // 模擬：pending 已過期
-  env.db.prepare('UPDATE requests SET expires_at = ? WHERE request_id = ?').run(Date.now() - 1, id1);
-  env.model.delayMs = 0;
-  const r2 = await c.post(url, { request_id: rid(), text: VAGUE });
+test('提交後連線中斷：伺服器已寫入，客戶端以同一 request_id 重送得到同一結果', async () => {
+  const env = await studentEnv();
+  const tab = await Tab.open(env);
+  const id = rid();
+  // 第一次請求的回應「沒送到」客戶端：直接丟掉
+  await env.app.request(tab.url, { method: 'POST', headers: { cookie: tab.c.cookie, 'content-type': 'application/json' }, body: JSON.stringify({ request_id: id, text: VAGUE, turn_version: 0 }) });
+  const again = await tab.answer(VAGUE, { id, version: 0 });
+  assert.equal(again.status, 200);
+  assert.equal(again.json.replayed, true);
+  assert.equal(env.model.calls.length, 1);
+  assert.equal(assertSingleTrack(env.db, tab.view.session_id), 1);
+});
+
+test('真正關閉後重開同一 DB 檔：新實例取得租約、復原 pending；舊程序的結果無法寫入', async () => {
+  const env = await studentEnv({}, { gated: true });
+  const lease1 = acquireLease(env.db, 'student-api', { leaseMs: 30000 });
+  const tab = await Tab.open(env);
+  const id = rid();
+  const pOld = tab.answer(VAGUE, { id, version: 0 });
+  await env.model.waitForCalls(1);
+  // 舊實例仍有心跳時，新實例不能啟動
+  const probe = openTutorDb(env.cfg.tutorDbPath);
+  assert.throws(() => acquireLease(probe, 'student-api', { leaseMs: 30000 }), LeaseHeldError);
+  probe.close();
+  // 舊實例當掉：連線真正關閉（之後心跳過期）
+  env.db.close();
+  const db2 = openTutorDb(env.cfg.tutorDbPath);
+  const model2 = new FakeModel();
+  const { app: app2, engine: engine2 } = await makeStudentApp(db2, env.cfg, model2);
+  assert.throws(() => acquireLease(db2, 'student-api', { leaseMs: 30000 }), LeaseHeldError);
+  const inst2 = acquireLease(db2, 'student-api', { leaseMs: 30000, now: Date.now() + 60000 });   // 舊心跳已過期
+  assert.notEqual(inst2, lease1);
+  assert.equal(engine2.recoverOnStartup(), 1);
+  const c2 = client(app2); c2.cookie = tab.c.cookie;
+  const r2 = await c2.post(tab.url, { request_id: id, text: VAGUE, turn_version: 0 });
   assert.equal(r2.status, 200);
-  const r1 = await p1;
-  assert.equal(r1.status, 409);
-  assert.equal(r1.json.error, 'superseded');
-  assert.equal(env.db.prepare('SELECT rounds FROM sessions WHERE session_id = ?').get(s.session_id).rounds, 1);
-  assert.equal(env.db.prepare("SELECT status FROM api_calls WHERE request_id = ?").get(id1).status, 'discarded');
+  // 舊程序的模型呼叫此時才回來：它的連線已關，寫入失敗
+  env.model.release();
+  await assert.rejects(pOld.then(r => { if (r.status >= 500) throw new Error('old write failed'); return r; }));
+  assert.equal(assertSingleTrack(db2, tab.view.session_id), 1);
+  releaseLease(db2, 'student-api', inst2);
+  db2.close();
 });
 
 test('重啟復原：殘留的 pending 標成 expired，學生可重送同一 request_id', async () => {
-  const env = await studentEnv();
-  const { c, s, url } = await begin(env);
+  const env = await studentEnv({}, { gated: true });
+  const tab = await Tab.open(env);
   const id = rid();
-  const studentId = env.db.prepare('SELECT student_id FROM sessions').get().student_id;
-  // 模擬：預留後程序當掉（沒有寫入）
-  env.db.prepare(`INSERT INTO requests(request_id, session_id, student_id, input_hash, status, created_at, expires_at)
-    VALUES (?,?,?,?, 'pending', ?, ?)`).run(id, s.session_id, studentId, 'x', Date.now(), Date.now() + 3600_000);
-  assert.equal((await c.post(url, { request_id: rid(), text: VAGUE })).json.error, 'busy');
-  const fresh = new TutorEngine({ db: env.db, content: env.content, model: env.model, cfg: env.cfg });
-  assert.equal(fresh.recoverOnStartup(), 1);
-  const ok = await c.post(url, { request_id: rid(), text: VAGUE });
+  tab.answer(VAGUE, { id }).catch(() => {});
+  await env.model.waitForCalls(1);
+  env.model.gated = false;
+  assert.equal((await tab.answer('別的', { version: 0 })).json.error, 'busy');
+  assert.equal(env.engine.recoverOnStartup(), 1);
+  assert.equal(env.db.prepare("SELECT status FROM attempts").get().status, 'expired');
+  const ok = await tab.answer(VAGUE, { id, version: 0 });
   assert.equal(ok.status, 200);
+  env.model.release();   // 舊的那一筆回來 → superseded
+  assert.equal(assertSingleTrack(env.db, tab.view.session_id), 1);
 });

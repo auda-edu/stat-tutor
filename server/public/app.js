@@ -1,7 +1,9 @@
-// 學生端：只送作答文字、session_id、request_id。狀態由伺服器掌握，不用 localStorage。
+// 學生端：只送作答文字、request_id、目前輪次版本（session_id 在網址上）。狀態由伺服器掌握，不用 localStorage。
 const $ = id => document.getElementById(id);
+
+import { newRequestId } from './rid.js';
 let S = null;            // 伺服器回傳的 session 檢視
-let pendingReq = null;   // { id, text }：送出後到成功前保留，斷線重送用同一個 request_id
+let pendingReq = null;   // { id, text, version }：送出後到成功前保留，斷線重送用同一個 request_id 與版本
 
 async function api(method, url, body) {
   const r = await fetch(url, { method, credentials: 'same-origin',
@@ -12,7 +14,8 @@ async function api(method, url, body) {
 
 const ERR = { login_failed: '帳號或一次性密碼不正確（一次性密碼只能用一次）。', rate_limited: '今天的作答次數已達上限。',
   busy: '上一筆作答還在處理中，請稍候。', timeout: 'AI 回應逾時，請再送出一次。', upstream: 'AI 暫時沒有回應，請再送出一次。',
-  parse: 'AI 回應格式有誤，請再送出一次。', session_closed: '這一題已經完成。', too_long: '回答太長了，請精簡到 1500 字以內。' };
+  invalid_output: 'AI 回應格式有誤，請再送出一次。', attempt_expired: '處理逾時，請再送出一次。',
+  version_conflict: '這一題在別的分頁或裝置已經有進度，畫面已更新；你的答案還在輸入框，確認後再送出。', session_closed: '這一題已經完成。', too_long: '回答太長了，請精簡到 1500 字以內。' };
 
 function bubble(role, text) {
   const d = document.createElement('div');
@@ -66,17 +69,23 @@ async function boot() {
 async function send() {
   const text = $('ans').value.trim();
   if (!S || !text) { status('先寫下你的想法再送出。'); return; }
-  if (!pendingReq || pendingReq.text !== text) pendingReq = { id: crypto.randomUUID(), text };
+  if (!pendingReq || pendingReq.text !== text || pendingReq.version !== S.turn_version) pendingReq = { id: newRequestId(), text, version: S.turn_version };
   $('send').disabled = true; $('ans').disabled = true;
   status(S.state === 'transfer' ? '評分中…' : '助教思考中…');
   for (let attempt = 0; attempt < 20; attempt++) {
     let r;
-    try { r = await api('POST', `/api/sessions/${S.session_id}/answer`, { request_id: pendingReq.id, text }); }
+    try { r = await api('POST', `/api/sessions/${S.session_id}/answer`, { request_id: pendingReq.id, text, turn_version: pendingReq.version }); }
     catch { await new Promise(ok => setTimeout(ok, 1500)); continue; }   // 斷線：同一 request_id 重送
     if (r.status === 202) { await new Promise(ok => setTimeout(ok, 1500)); continue; }  // 伺服器還在處理
     if (r.status === 200) { S = r.d.session; pendingReq = null; $('ans').value = ''; status(''); render(); return; }
     if (r.status === 401) return boot();
     status(ERR[r.d.error] || '發生錯誤，請再送出一次。', true);
+    if (r.d.error === 'version_conflict' || r.d.error === 'superseded') {
+      const v = await api('GET', `/api/sessions/${S.session_id}`); S = v.d.session; pendingReq = null; render();
+      $('ans').value = text; status(ERR.version_conflict, true);
+      if (S.state === 'done') return;
+      break;
+    }
     if (r.d.error === 'session_closed') { const v = await api('GET', `/api/sessions/${S.session_id}`); S = v.d.session; render(); return; }
     break;
   }

@@ -1,3 +1,4 @@
+import { matchedRoutes } from 'hono/route';
 // 營運日誌：只記時間、路由、狀態碼、耗時、token 數等；不得寫作答原文或模型回覆。
 // 呼叫端只能傳白名單欄位，其他欄位一律丟棄。
 const ALLOWED = new Set(['evt', 'route', 'method', 'status', 'ms', 'kind', 'model', 'input_tokens', 'output_tokens',
@@ -15,10 +16,14 @@ export function opsLog(fields) {
   sink(JSON.stringify(out));
 }
 
+// 只記路由樣板（例如 /api/sessions/:id/answer），不記實際路徑；沒有對應路由的請求記成 unmatched。
+export function routeTemplate(c) {
+  const r = matchedRoutes(c).filter(x => x.method !== 'ALL').at(-1);
+  return r ? r.path : 'unmatched';
+}
+
 export const requestLogger = service => async (c, next) => {
   const t0 = Date.now();
   await next();
-  // 路徑中的 id 換成 :id，避免日誌成為可串接的個人軌跡
-  const route = c.req.path.replace(/[0-9a-f]{8}-[0-9a-f-]{27,}/gi, ':id');
-  opsLog({ evt: 'http', service, method: c.req.method, route, status: c.res.status, ms: Date.now() - t0 });
+  opsLog({ evt: 'http', service, method: c.req.method, route: routeTemplate(c), status: c.res.status, ms: Date.now() - t0 });
 };

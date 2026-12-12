@@ -59,3 +59,31 @@ export function parseJsonReply(text) {
   const m = String(text || '').match(/\{[\s\S]*\}/);
   return JSON.parse(m ? m[0] : text);
 }
+
+// 明確的 schema 驗證：不符就拒收（呼叫端標成錯誤），不做截限或猜測。
+export class SchemaError extends Error {}
+const strArray = (v, name) => {
+  if (v === undefined) return [];
+  if (!Array.isArray(v) || v.some(x => typeof x !== 'string') || v.length > 20) throw new SchemaError(name);
+  return v;
+};
+
+export function validateTutorReply(o) {
+  if (!o || typeof o !== 'object') throw new SchemaError('object');
+  if (typeof o.reply !== 'string' || !o.reply.trim() || o.reply.length > 4000) throw new SchemaError('reply');
+  if (typeof o.done !== 'boolean') throw new SchemaError('done');
+  return { reply: o.reply.trim(), done: o.done, misconceptions: strArray(o.misconceptions, 'misconceptions'),
+    understanding: typeof o.understanding === 'string' ? o.understanding.slice(0, 20) : null };
+}
+
+export function validateGrade(o, rubric) {
+  if (!o || typeof o !== 'object') throw new SchemaError('object');
+  if (!Number.isInteger(o.score) || o.score < 0 || o.score > 3) throw new SchemaError('score');
+  const labels = rubric.map(r => r.l);
+  if (typeof o.label !== 'string' || !labels.includes(o.label)) throw new SchemaError('label');
+  if (typeof o.justification !== 'string' || !o.justification.trim() || o.justification.length > 2000) throw new SchemaError('justification');
+  if (!Array.isArray(o.misconceptions)) throw new SchemaError('misconceptions');
+  if (!Array.isArray(o.key_points_met)) throw new SchemaError('key_points_met');
+  return { score: o.score, label: o.label, justification: o.justification.trim(),
+    misconceptions: strArray(o.misconceptions, 'misconceptions'), key_points_met: strArray(o.key_points_met, 'key_points_met') };
+}

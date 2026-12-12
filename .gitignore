@@ -7,6 +7,7 @@ worker/.wrangler/
 # 環境變數檔
 .env
 .env.*
+!.env.example
 
 # Node 套件
 node_modules/

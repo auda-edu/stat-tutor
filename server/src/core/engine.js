@@ -1,14 +1,18 @@
 // 作答狀態機（規格 §5）：伺服器決定題目、輪數、遷移題與評分。
-// 學生端只送：作答文字、session_id、request_id。
+// 學生端只送：作答文字、request_id、目前的輪次版本 turn_version（session_id 在路徑上）。
 //
 // 每次作答：
-//   1. 短交易：驗證 session 歸屬與狀態、冪等檢查、預留 request（每個 session 同時只有一筆 pending）、配額
+//   1. 短交易：驗證歸屬與狀態 → 已完成的 request_id 先重播 → 核對輪次版本 → 只允許一筆 pending
+//      → 配額（按 attempt 計）→ 產生伺服器端 attempt（有效期限、預期輪次版本）
 //   2. 交易外：呼叫模型（逾時中止）
-//   3. 短交易：確認 request 仍為 pending，寫入有效回合、api_calls、更新狀態，存下回應以供重取
+//   3. 短交易：核對 attempt 仍是該 request 的目前 attempt、未過期、session 版本未變；
+//      全部成立才寫入有效回合並把版本 +1。不成立的結果一律丟棄（api_calls 照記，status = discarded）。
+//
+// 單實例前提：原型只允許一個 student-api 實例（見 lease.js）。啟動復原只在取得租約後執行。
 //
 // 狀態：explain（解釋＋最多 3 次追問）→ transfer（遷移題）→ done（已評分）
 import { redact } from './redact.js';
-import { tutorPrompt, gradePrompt, parseJsonReply, MAXR, PROMPT_VERSION, RUBRIC_VERSION } from './prompts.js';
+import { tutorPrompt, gradePrompt, parseJsonReply, validateTutorReply, validateGrade, MAXR, PROMPT_VERSION, RUBRIC_VERSION } from './prompts.js';
 import { publicConcept, questionText, rubricLabels } from './content.js';
 import { tx, uuid, iso, sha256 } from './util.js';
 import { opsLog } from './log.js';
@@ -26,11 +30,15 @@ export class TutorEngine {
     this.offered = offered || [{ concept: 'p', mode: 'pre' }];
   }
 
-  // 伺服器重啟後的復原：本服務是單一實例，啟動時殘留的 pending 都是中斷的請求，標成 expired 讓學生可重送。
+  // 啟動復原：只在取得單實例租約後呼叫。殘留的 pending 都屬於已停止的舊實例，標成 expired 讓學生可重送。
   recoverOnStartup() {
-    const r = this.db.prepare("UPDATE requests SET status = 'expired', error = 'restart', completed_at = ? WHERE status = 'pending'").run(Date.now());
-    if (r.changes) opsLog({ evt: 'recover', count: Number(r.changes) });
-    return Number(r.changes);
+    const now = Date.now();
+    return tx(this.db, () => {
+      this.db.prepare("UPDATE attempts SET status = 'expired', error = 'restart', finished_at = ? WHERE status = 'pending'").run(now);
+      const r = this.db.prepare("UPDATE requests SET status = 'expired', error = 'restart', completed_at = ? WHERE status = 'pending'").run(now);
+      if (r.changes) opsLog({ evt: 'recover', count: Number(r.changes) });
+      return Number(r.changes);
+    });
   }
 
   offeredList() {
@@ -48,10 +56,10 @@ export class TutorEngine {
       if (open) return open.session_id;
       const id = uuid();
       this.db.prepare(`INSERT INTO sessions(session_id, student_id, block_id, concept_id, content_version, mode,
-        feedback_type_assigned, feedback_type_used, prompt_version, model, state, rounds, started_at)
-        VALUES (?,?,NULL,?,?,?,'socratic','socratic',?,?,'explain',0,?)`)
+        feedback_type_assigned, feedback_type_used, prompt_version, model, state, rounds, turn_version, started_at)
+        VALUES (?,?,NULL,?,?,?,'socratic','socratic',?,?,'explain',0,0,?)`)
         .run(id, studentId, conceptId, this.content.version, mode, PROMPT_VERSION, this.model.name, iso());
-      this.addTurn(id, 'question', questionText(this.content.C[conceptId], mode), null);
+      this.addTurn(id, 'question', questionText(this.content.C[conceptId], mode), null, null, 0);
       return id;
     });
   }
@@ -61,10 +69,10 @@ export class TutorEngine {
     return r ? r.session_id : null;
   }
 
-  addTurn(sessionId, role, text, requestId) {
+  addTurn(sessionId, role, text, requestId, attemptId, version) {
     const { n } = this.db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM turns WHERE session_id = ?').get(sessionId);
-    this.db.prepare('INSERT INTO turns(session_id, seq, role, text, request_id, created_at) VALUES (?,?,?,?,?,?)')
-      .run(sessionId, n, role, text, requestId, iso());
+    this.db.prepare('INSERT INTO turns(session_id, seq, role, text, request_id, attempt_id, turn_version, created_at) VALUES (?,?,?,?,?,?,?,?)')
+      .run(sessionId, n, role, text, requestId, attemptId, version, iso());
   }
 
   getOwnedSession(sessionId, studentId) {
@@ -73,21 +81,22 @@ export class TutorEngine {
     return s;
   }
 
-  // 學生端可見的狀態：題目、自己的作答、助教回覆、遷移題、分數與評語。
-  // 不含：標準答案、核心要素、迷思代碼、評分理由以外的評分欄位、模型與提示版本。
+  // 學生端可見的狀態（白名單）：題目、自己的作答、助教回覆、遷移題、分數／等級／評語、輪次版本。
   view(sessionId, studentId) {
     const s = this.getOwnedSession(sessionId, studentId);
     const turns = this.db.prepare('SELECT seq, role, text FROM turns WHERE session_id = ? ORDER BY seq').all(s.session_id);
     const g = s.state === 'done'
       ? this.db.prepare('SELECT score, label, justification FROM grades WHERE session_id = ? ORDER BY created_at DESC LIMIT 1').get(s.session_id)
       : null;
-    const pending = this.db.prepare("SELECT request_id FROM requests WHERE session_id = ? AND status = 'pending' AND expires_at > ?").get(s.session_id, Date.now());
+    const pending = this.db.prepare(`SELECT r.request_id FROM requests r JOIN attempts a ON a.attempt_id = r.current_attempt_id
+      WHERE r.session_id = ? AND r.status = 'pending' AND a.expires_at > ?`).get(s.session_id, Date.now());
     return {
       session_id: s.session_id,
       concept: publicConcept(this.content, s.concept_id, s.mode),
       state: s.state,
       rounds: s.rounds,
       max_rounds: MAXR,
+      turn_version: s.turn_version,
       messages: turns.map(t => ({ seq: t.seq, role: t.role, text: t.text })),
       pending_request_id: pending ? pending.request_id : null,
       grade: g ? { score: g.score, label: g.label, justification: g.justification } : null,
@@ -95,11 +104,22 @@ export class TutorEngine {
     };
   }
 
+  // 釋放 session 中已過期的 pending（attempt 逾時、程序卡住）
+  expireStale(sessionId, nowMs) {
+    const stale = this.db.prepare(`SELECT r.request_id, a.attempt_id FROM requests r JOIN attempts a ON a.attempt_id = r.current_attempt_id
+      WHERE r.session_id = ? AND r.status = 'pending' AND a.expires_at <= ?`).all(sessionId, nowMs);
+    for (const x of stale) {
+      this.db.prepare("UPDATE attempts SET status = 'expired', error = 'timeout', finished_at = ? WHERE attempt_id = ? AND status = 'pending'").run(nowMs, x.attempt_id);
+      this.db.prepare("UPDATE requests SET status = 'expired', error = 'timeout', completed_at = ? WHERE request_id = ?").run(nowMs, x.request_id);
+    }
+  }
+
   // 回傳 { status, body }
-  async submit(studentId, sessionId, requestId, text) {
+  async submit(studentId, sessionId, { request_id: requestId, text, turn_version: turnVersion } = {}) {
     if (typeof requestId !== 'string' || !REQ_ID.test(requestId)) throw new HttpError(400, 'bad_request_id');
     if (typeof text !== 'string' || !text.trim()) throw new HttpError(400, 'empty_answer');
     if (text.length > MAX_ANSWER_CHARS) throw new HttpError(400, 'too_long', { max: MAX_ANSWER_CHARS });
+    if (!Number.isInteger(turnVersion) || turnVersion < 0) throw new HttpError(400, 'bad_turn_version');
     const red = redact(text.trim());
     const inputHash = sha256(red);
     const nowMs = Date.now();
@@ -112,34 +132,40 @@ export class TutorEngine {
       if (ex) {
         if (ex.session_id !== s.session_id || ex.student_id !== studentId) throw new HttpError(409, 'request_id_conflict');
         if (ex.input_hash !== inputHash) throw new HttpError(409, 'request_id_reused');
+        // 已完成：先重播，不看版本
         if (ex.status === 'done') return { replay: JSON.parse(ex.response_json) };
-        if (ex.status === 'pending' && ex.expires_at > nowMs) return { pending: true };
+        if (ex.status === 'pending') {
+          const a = this.db.prepare('SELECT expires_at FROM attempts WHERE attempt_id = ?').get(ex.current_attempt_id);
+          if (a && a.expires_at > nowMs) return { pending: true };
+        }
+        if (ex.expected_version !== turnVersion) throw new HttpError(409, 'version_conflict', { turn_version: s.turn_version });
       }
+      if (s.turn_version !== turnVersion) throw new HttpError(409, 'version_conflict', { turn_version: s.turn_version });
       if (!['explain', 'transfer'].includes(s.state)) throw new HttpError(409, 'session_closed');
-      // 過期的 pending 釋放（逾時或中斷）
-      this.db.prepare("UPDATE requests SET status = 'expired', error = 'timeout', completed_at = ? WHERE session_id = ? AND status = 'pending' AND expires_at <= ?")
-        .run(nowMs, s.session_id, nowMs);
+      this.expireStale(s.session_id, nowMs);
       const live = this.db.prepare("SELECT request_id FROM requests WHERE session_id = ? AND status = 'pending'").get(s.session_id);
       if (live) throw new HttpError(409, 'busy', { pending_request_id: live.request_id });
       const dayStart = new Date(new Date(nowMs).toISOString().slice(0, 10)).getTime();
-      const { n } = this.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE student_id = ? AND created_at >= ?').get(studentId, dayStart);
+      const { n } = this.db.prepare('SELECT COUNT(*) AS n FROM attempts WHERE student_id = ? AND created_at >= ?').get(studentId, dayStart);
       if (n >= this.cfg.dailyLimitPerStudent) throw new HttpError(429, 'rate_limited');
+      const attemptId = uuid();
       if (ex) {
-        // 同一 request_id 先前失敗或過期：允許以同一 id 重試
-        this.db.prepare("UPDATE requests SET status = 'pending', error = NULL, created_at = ?, expires_at = ?, completed_at = NULL WHERE request_id = ?")
-          .run(nowMs, nowMs + holdMs, requestId);
+        this.db.prepare("UPDATE requests SET status = 'pending', error = NULL, current_attempt_id = ?, completed_at = NULL WHERE request_id = ?")
+          .run(attemptId, requestId);
       } else {
-        this.db.prepare(`INSERT INTO requests(request_id, session_id, student_id, input_hash, status, created_at, expires_at)
-          VALUES (?,?,?,?,'pending',?,?)`).run(requestId, s.session_id, studentId, inputHash, nowMs, nowMs + holdMs);
+        this.db.prepare(`INSERT INTO requests(request_id, session_id, student_id, input_hash, expected_version, status, current_attempt_id, created_at)
+          VALUES (?,?,?,?,?,'pending',?,?)`).run(requestId, s.session_id, studentId, inputHash, s.turn_version, attemptId, nowMs);
       }
-      const turns = this.db.prepare("SELECT role, text FROM turns WHERE session_id = ? ORDER BY seq").all(s.session_id);
-      return { session: s, turns };
+      this.db.prepare(`INSERT INTO attempts(attempt_id, request_id, session_id, student_id, expected_version, status, created_at, expires_at)
+        VALUES (?,?,?,?,?,'pending',?,?)`).run(attemptId, requestId, s.session_id, studentId, s.turn_version, nowMs, nowMs + holdMs);
+      const turns = this.db.prepare('SELECT role, text FROM turns WHERE session_id = ? ORDER BY seq').all(s.session_id);
+      return { session: s, turns, attemptId };
     });
     if (reserved.replay) return { status: 200, body: { ...reserved.replay, replayed: true } };
     if (reserved.pending) return { status: 202, body: { request_id: requestId, status: 'pending' } };
 
     // ── 2. 交易外：呼叫模型 ──
-    const s = reserved.session;
+    const { session: s, attemptId } = reserved;
     const turns = [...reserved.turns.map(t => ({ role: t.role === 'question' ? 'tutor' : t.role, text: t.text })), { role: 'student', text: red }];
     const kind = s.state === 'explain' ? 'tutor' : 'grade';
     const prompt = kind === 'tutor'
@@ -151,53 +177,75 @@ export class TutorEngine {
     let result = null, parsed = null, err = null;
     try {
       result = await this.model.complete({ ...prompt, signal: ac.signal });
-      parsed = parseJsonReply(result.text);
-      if (kind === 'tutor' && (typeof parsed.reply !== 'string' || !parsed.reply.trim())) throw new Error('bad_reply');
-      if (kind === 'grade' && !Number.isFinite(parseInt(parsed.score, 10))) throw new Error('bad_grade');
+      const raw = parseJsonReply(result.text);
+      parsed = kind === 'tutor' ? validateTutorReply(raw) : validateGrade(raw, this.content.RUBRIC);
     } catch (e) {
-      err = ac.signal.aborted ? 'timeout' : (result ? 'parse' : 'upstream');
+      err = ac.signal.aborted ? 'timeout' : (result ? 'invalid_output' : 'upstream');
     } finally { clearTimeout(timer); }
     const ms = Date.now() - t0;
 
-    // ── 3. 短交易：寫入 ──
+    // ── 3. 短交易：核對 attempt 後寫入 ──
     return tx(this.db, () => {
-      const usage = result?.usage || {};
-      const callStatus = err || 'ok';
-      const req = this.db.prepare('SELECT status FROM requests WHERE request_id = ?').get(requestId);
-      const superseded = !req || req.status !== 'pending';
-      this.db.prepare(`INSERT INTO api_calls(call_id, session_id, request_id, kind, model, input_tokens, cache_write_tokens,
-        cache_read_tokens, output_tokens, cost, status, ms, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-        .run(uuid(), s.session_id, requestId, kind, result?.model || this.model.name, usage.input_tokens ?? null,
-          usage.cache_write_tokens ?? null, usage.cache_read_tokens ?? null, usage.output_tokens ?? null,
-          this.cost(usage), superseded && !err ? 'discarded' : callStatus, ms, iso());
-      opsLog({ evt: 'model', kind, model: result?.model || this.model.name, ms, status: superseded && !err ? 'discarded' : callStatus,
-        input_tokens: usage.input_tokens, output_tokens: usage.output_tokens });
-      if (superseded) return { status: 409, body: { error: 'superseded', request_id: requestId } };
+      const now = Date.now();
+      const att = this.db.prepare('SELECT * FROM attempts WHERE attempt_id = ?').get(attemptId);
+      const req = this.db.prepare('SELECT status, current_attempt_id FROM requests WHERE request_id = ?').get(requestId);
+      const cur = this.db.prepare('SELECT turn_version, rounds, state FROM sessions WHERE session_id = ?').get(s.session_id);
+      let verdict = 'ok';
+      if (!att || att.status !== 'pending' || !req || req.status !== 'pending' || req.current_attempt_id !== attemptId) verdict = 'superseded';
+      else if (now > att.expires_at) verdict = 'attempt_expired';
+      else if (cur.turn_version !== att.expected_version) verdict = 'version_conflict';
+
+      const usage = result?.usage;
+      const known = !!usage;   // 逾時、連線失敗：用量未知，記 NULL 不記 0
+      this.db.prepare(`INSERT INTO api_calls(call_id, session_id, request_id, attempt_id, kind, model, usage_known, input_tokens, cache_write_tokens,
+        cache_read_tokens, output_tokens, cost, status, ms, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+        .run(uuid(), s.session_id, requestId, attemptId, kind, result?.model || this.model.name, known ? 1 : 0,
+          known ? usage.input_tokens ?? null : null, known ? usage.cache_write_tokens ?? null : null,
+          known ? usage.cache_read_tokens ?? null : null, known ? usage.output_tokens ?? null : null,
+          known ? this.cost(usage) : null, verdict === 'ok' ? (err || 'ok') : 'discarded', ms, iso());
+      opsLog({ evt: 'model', kind, model: result?.model || this.model.name, ms, status: verdict === 'ok' ? (err || 'ok') : 'discarded',
+        input_tokens: known ? usage.input_tokens : null, output_tokens: known ? usage.output_tokens : null });
+
+      if (verdict === 'superseded') {
+        if (att && att.status === 'pending') this.db.prepare("UPDATE attempts SET status = 'discarded', error = 'superseded', finished_at = ? WHERE attempt_id = ?").run(now, attemptId);
+        return { status: 409, body: { error: 'superseded', request_id: requestId } };
+      }
+      if (verdict === 'attempt_expired') {
+        this.db.prepare("UPDATE attempts SET status = 'expired', error = 'late', finished_at = ? WHERE attempt_id = ?").run(now, attemptId);
+        this.db.prepare("UPDATE requests SET status = 'expired', error = 'late', completed_at = ? WHERE request_id = ?").run(now, requestId);
+        return { status: 409, body: { error: 'attempt_expired', retry: true, request_id: requestId } };
+      }
+      if (verdict === 'version_conflict') {
+        this.db.prepare("UPDATE attempts SET status = 'discarded', error = 'version_conflict', finished_at = ? WHERE attempt_id = ?").run(now, attemptId);
+        this.db.prepare("UPDATE requests SET status = 'failed', error = 'version_conflict', completed_at = ? WHERE request_id = ?").run(now, requestId);
+        return { status: 409, body: { error: 'version_conflict', turn_version: cur.turn_version } };
+      }
       if (err) {
-        this.db.prepare("UPDATE requests SET status = 'failed', error = ?, completed_at = ? WHERE request_id = ?").run(err, Date.now(), requestId);
+        this.db.prepare("UPDATE attempts SET status = 'failed', error = ?, finished_at = ? WHERE attempt_id = ?").run(err, now, attemptId);
+        this.db.prepare("UPDATE requests SET status = 'failed', error = ?, completed_at = ? WHERE request_id = ?").run(err, now, requestId);
         return { status: err === 'timeout' ? 504 : 502, body: { error: err, retry: true, request_id: requestId } };
       }
-      this.addTurn(s.session_id, 'student', red, requestId);
+
+      const v = att.expected_version;
+      this.addTurn(s.session_id, 'student', red, requestId, attemptId, v);
       if (kind === 'tutor') {
-        const rounds = s.rounds + 1;
-        this.addTurn(s.session_id, 'tutor', String(parsed.reply).slice(0, 2000), requestId);
-        const toTransfer = parsed.done === true || rounds >= MAXR;
-        if (toTransfer) this.addTurn(s.session_id, 'transfer', this.content.C[s.concept_id].transfer, requestId);
-        this.db.prepare('UPDATE sessions SET rounds = ?, state = ? WHERE session_id = ?')
+        const rounds = cur.rounds + 1;
+        this.addTurn(s.session_id, 'tutor', parsed.reply.slice(0, 2000), requestId, attemptId, v);
+        const toTransfer = parsed.done || rounds >= MAXR;
+        if (toTransfer) this.addTurn(s.session_id, 'transfer', this.content.C[s.concept_id].transfer, requestId, attemptId, v);
+        this.db.prepare('UPDATE sessions SET rounds = ?, state = ?, turn_version = turn_version + 1 WHERE session_id = ?')
           .run(rounds, toTransfer ? 'transfer' : 'explain', s.session_id);
       } else {
-        const score = Math.max(0, Math.min(3, parseInt(parsed.score, 10)));
-        const arr = v => JSON.stringify(Array.isArray(v) ? v.map(String).slice(0, 20) : []);
         this.db.prepare(`INSERT INTO grades(grade_id, session_id, grader, score, label, justification, misconceptions,
           key_points_met, rubric_version, prompt_version, model, batch_job_id, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,NULL,?)`)
-          .run(uuid(), s.session_id, 'live_model', score, this.content.RUBRIC[score].l, String(parsed.justification || '').slice(0, 1000),
-            arr(parsed.misconceptions), arr(parsed.key_points_met), RUBRIC_VERSION, PROMPT_VERSION, result.model, iso());
-        this.db.prepare("UPDATE sessions SET state = 'done', ended_at = ? WHERE session_id = ?").run(iso(), s.session_id);
+          .run(uuid(), s.session_id, 'live_model', parsed.score, parsed.label, parsed.justification.slice(0, 1000),
+            JSON.stringify(parsed.misconceptions), JSON.stringify(parsed.key_points_met), RUBRIC_VERSION, PROMPT_VERSION, result.model, iso());
+        this.db.prepare("UPDATE sessions SET state = 'done', ended_at = ?, turn_version = turn_version + 1 WHERE session_id = ?").run(iso(), s.session_id);
       }
+      this.db.prepare("UPDATE attempts SET status = 'done', finished_at = ? WHERE attempt_id = ?").run(now, attemptId);
+      this.db.prepare("UPDATE requests SET status = 'done', completed_at = ? WHERE request_id = ?").run(now, requestId);
       const body = { request_id: requestId, session: this.view(s.session_id, studentId) };
-      body.session.pending_request_id = null;
-      this.db.prepare("UPDATE requests SET status = 'done', response_json = ?, completed_at = ? WHERE request_id = ?")
-        .run(JSON.stringify(body), Date.now(), requestId);
+      this.db.prepare('UPDATE requests SET response_json = ? WHERE request_id = ?').run(JSON.stringify(body), requestId);
       return { status: 200, body };
     });
   }

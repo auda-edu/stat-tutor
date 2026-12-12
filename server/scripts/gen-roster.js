@@ -32,6 +32,7 @@ export function writeRoster(db, outDir, n = 45) {
 
 if (process.argv[1] && process.argv[1].replace(/\\/g, '/').endsWith('scripts/gen-roster.js')) {
   const arg = (k, d) => { const i = process.argv.indexOf(k); return i > 0 ? process.argv[i + 1] : d; };
+  process.umask(0o007);
   const cfg = loadStudentConfig();
   const db = openTutorDb(cfg.tutorDbPath);
   const out = path.resolve(arg('--out', 'roster-out'));

@@ -1,7 +1,14 @@
-# stat-tutor 第 1 階段（ACL NAS，只開 Tailscale，合成資料）
-# 用法見 deploy/README.md。變數從同目錄的 .env 讀（不進 git，範本見 .env.example）。
-# 記憶體上限合計 1 GB：student-api 512 MB + admin 384 MB + backup（需要時才跑）128 MB。
-# 不掛 Docker socket；容器檔案系統唯讀，只有資料卷可寫。
+# stat-tutor 第 1 階段（ACL NAS，合成資料，只在 tailnet 內提供）
+#
+# 入口：student-api 與 admin 各配一個 Tailscale sidecar（各自的 MagicDNS 主機名），由 tailscale serve 提供 HTTPS。
+#   https://<TS_HOSTNAME_STUDENT>.<tailnet>.ts.net  → student-api（127.0.0.1:8787，只在 sidecar 的網路命名空間內）
+#   https://<TS_HOSTNAME_ADMIN>.<tailnet>.ts.net    → admin（127.0.0.1:8788）
+#   兩個不同主機名 + host-only、Secure 的 __Host- cookie：兩邊的 cookie 互不相通；HTTPS 讓瀏覽器有安全上下文。
+#   主機不開任何埠（沒有 ports:）。
+# 隔離：學生端（ts-student + student-api）與管理端（ts-admin + admin）在不同 Docker 網路，學生容器連不到 admin。
+#   student-api 不掛 research、admin 資料夾；兩個服務用不同 UID，只共用 tutor 資料夾的群組。
+# 記憶體上限合計 1 GB：ts-student 128 + student-api 384 + ts-admin 128 + admin 256 + backup（需要時才跑）128 MB。
+# 不掛 Docker socket；應用容器根目錄唯讀、cap_drop ALL、no-new-privileges。
 name: stat-tutor
 
 x-app: &app
@@ -12,20 +19,42 @@ x-app: &app
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
-  user: "${APP_UID:-1000}:${APP_GID:-1000}"
   logging:
     driver: json-file
     options: { max-size: "10m", max-file: "9" }
 
+x-tailscale: &tailscale
+  image: tailscale/tailscale:v1.106.5@sha256:9119cc18a8d35d208f30dab95072c4311516c05f2419bc58b6f380008d10b387
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  mem_limit: 128m
+
 services:
+  ts-student:
+    <<: *tailscale
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY_STUDENT:-}
+      TS_HOSTNAME: ${TS_HOSTNAME_STUDENT:-stat-tutor}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS_STUDENT:-}
+    volumes:
+      - ${TS_STATE_ROOT:-/volume1/stat-tutor/tailscale}/student:/var/lib/tailscale
+      - ./tailscale/serve-student.json:/config/serve.json:ro
+    networks: [student_net]
+
   student-api:
     <<: *app
+    network_mode: service:ts-student
+    depends_on: [ts-student]
+    user: "${STUDENT_UID:-10001}:${SHARED_GID:-10000}"
     command: ["node", "--disable-warning=ExperimentalWarning", "src/student/main.js"]
     environment:
       STAT_TUTOR_SERVICE: student
       TUTOR_DB_PATH: /data/tutor/tutor.db
       CONTENT_DIR: /content
-      STUDENT_BIND: 0.0.0.0
+      STUDENT_BIND: ${STUDENT_BIND:-127.0.0.1}
       STUDENT_PORT: "8787"
       HASH_PEPPER: ${HASH_PEPPER:?請在 .env 設定 HASH_PEPPER}
       COURSE_ID: ${COURSE_ID:-biostat-dev}
@@ -36,54 +65,82 @@ services:
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       MODEL_TIMEOUT_MS: ${MODEL_TIMEOUT_MS:-30000}
       DAILY_LIMIT_PER_STUDENT: ${DAILY_LIMIT_PER_STUDENT:-200}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${CONTENT_PATH:-/volume1/stat-tutor/content}:/content:ro
-    ports:
-      - "${TAILSCALE_IP:?請在 .env 設定 NAS 的 Tailscale IP}:${STUDENT_HOST_PORT:-8787}:8787"
-    mem_limit: 512m
+    mem_limit: 384m
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/api/health"]
       interval: 30s
       timeout: 5s
       retries: 3
 
+  ts-admin:
+    <<: *tailscale
+    environment:
+      TS_AUTHKEY: ${TS_AUTHKEY_ADMIN:-}
+      TS_HOSTNAME: ${TS_HOSTNAME_ADMIN:-stat-tutor-admin}
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_USERSPACE: "true"
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_EXTRA_ARGS: ${TS_EXTRA_ARGS_ADMIN:-}
+    volumes:
+      - ${TS_STATE_ROOT:-/volume1/stat-tutor/tailscale}/admin:/var/lib/tailscale
+      - ./tailscale/serve-admin.json:/config/serve.json:ro
+    networks: [admin_net]
+
   admin:
     <<: *app
+    network_mode: service:ts-admin
+    depends_on: [ts-admin]
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
     command: ["node", "--disable-warning=ExperimentalWarning", "src/admin/main.js"]
     environment:
       STAT_TUTOR_SERVICE: admin
       TUTOR_DB_PATH: /data/tutor/tutor.db
       RESEARCH_DB_PATH: /data/research/research.db
-      ADMIN_BIND: 0.0.0.0
+      ADMIN_DB_PATH: /data/admin/admin.db
+      ADMIN_BIND: ${ADMIN_BIND:-127.0.0.1}
       ADMIN_PORT: "8788"
       HASH_PEPPER: ${HASH_PEPPER:?請在 .env 設定 HASH_PEPPER}
       COURSE_ID: ${COURSE_ID:-biostat-dev}
       AUTH_PROVIDER: ${AUTH_PROVIDER:-dev}
       OFFERED: ${OFFERED:-p:pre}
       RESEARCH_ENABLED: ${RESEARCH_ENABLED:-false}
-      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      COOKIE_SECURE: ${COOKIE_SECURE:-true}
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
-    # 只綁 Tailscale 介面
-    ports:
-      - "${TAILSCALE_IP:?請在 .env 設定 NAS 的 Tailscale IP}:${ADMIN_HOST_PORT:-8788}:8788"
-    mem_limit: 384m
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
+    mem_limit: 256m
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8788/admin/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
 
-  # 備份：docker compose run --rm backup（排程由 NAS 的 cron 呼叫）
+  # 備份：docker compose --profile tools run --rm backup（排程由 NAS 的 cron 呼叫）
   backup:
     <<: *app
     restart: "no"
     profiles: [tools]
+    network_mode: none
+    user: "${ADMIN_UID:-10002}:${SHARED_GID:-10000}"
     command: ["node", "--disable-warning=ExperimentalWarning", "scripts/backup.js", "--out", "/backups", "--keep-days", "30"]
     environment:
       TUTOR_DB_PATH: /data/tutor/tutor.db
       RESEARCH_DB_PATH: /data/research/research.db
+      ADMIN_DB_PATH: /data/admin/admin.db
       BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+      DATA_CLASSIFICATION: ${DATA_CLASSIFICATION:-real}
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
+      - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
       - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups
     mem_limit: 128m
+
+networks:
+  student_net: {}
+  admin_net: {}

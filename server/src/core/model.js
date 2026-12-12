@@ -35,20 +35,28 @@ export class AnthropicModel {
 // 假模型：不打真 API。依作答文字給出可預期的回應，供測試與本機端到端。
 // - 追問：學生答案同時提到「虛無假設」與「極端」→ done=true；否則追問。
 // - 評分：遷移題答案提到「效果」或「臨床」→ 3 分；解釋完整 → 2 分；否則 1 分。
-// 可設定 delayMs、failTimes（前 N 次丟錯）、hang（永不回應，用來測逾時）。
+// 可設定 delayMs、failTimes（前 N 次丟錯）、hang（永不回應，用來測逾時）、
+// gated（每次呼叫都等測試手動放行，用來做確定性的並行測試）、output（覆寫回傳的 JSON，用來測 schema 驗證）。
 export class FakeModel {
   constructor(opts = {}) {
     this.name = 'fake-model';
     this.delayMs = opts.delayMs || 0;
     this.failTimes = opts.failTimes || 0;
     this.hang = !!opts.hang;
+    this.gated = !!opts.gated;
+    this.output = opts.output || null;
     this.calls = [];
+    this.waiting = [];
   }
+  // 放行第 i 個等待中的呼叫（gated 模式）
+  release(i = 0) { const w = this.waiting.splice(i, 1)[0]; if (!w) throw new Error('no waiting call'); w(); }
+  async waitForCalls(n) { while (this.waiting.length < n) await new Promise(r => setTimeout(r, 1)); }
   async complete(req) {
     this.calls.push({ kind: req.kind, system: req.system, user: req.user });
     if (this.hang) {
       await new Promise((_, rej) => req.signal?.addEventListener('abort', () => rej(new Error('aborted'))));
     }
+    if (this.gated) await new Promise(res => this.waiting.push(res));
     if (this.delayMs) await new Promise(r => setTimeout(r, this.delayMs));
     if (this.failTimes > 0) { this.failTimes--; throw new Error('fake upstream failure'); }
     const studentLines = req.user.split('\n').filter(l => l.startsWith('學生：'));
@@ -69,7 +77,8 @@ export class FakeModel {
         justification: '（假模型評語）依你的解釋與遷移題作答給分。下一步：試著區分統計顯著與實際效果大小。',
         misconceptions: score < 2 ? ['M1'] : [], key_points_met: explained ? ['以虛無假設為真為前提（條件機率）'] : [] };
     }
-    const text = JSON.stringify(out);
+    if (this.output && this.output[req.kind] !== undefined) out = this.output[req.kind];
+    const text = typeof out === 'string' ? out : JSON.stringify(out);
     return { text, model: this.name, usage: { input_tokens: Math.ceil((req.system.length + req.user.length) / 2), output_tokens: Math.ceil(text.length / 2), cache_write_tokens: 0, cache_read_tokens: 0 } };
   }
 }

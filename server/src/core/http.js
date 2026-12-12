@@ -1,5 +1,9 @@
 // 共用 HTTP 中介層
+import { bodyLimit } from 'hono/body-limit';
 import { HttpError } from './engine.js';
+
+// JSON body 大小上限
+export const limitBody = maxSize => bodyLimit({ maxSize, onError: c => c.json({ error: 'body_too_large' }, 413) });
 
 // 只接受 JSON 的寫入請求：跨站表單無法送 application/json（會觸發 CORS 預檢），搭配 SameSite=Lax 降低 CSRF 風險。
 export const jsonOnlyWrites = async (c, next) => {

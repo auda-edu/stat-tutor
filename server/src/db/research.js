@@ -1,6 +1,5 @@
-// research.db：研究資料庫（同意、代碼對照、解鎖事件）。
-// 只有 admin（研究服務）可以開啟。學生服務的程式碼路徑不得匯入本檔：
-// test/isolation.test.js 會檢查匯入圖，另外這裡在執行期再擋一次。
+// research.db：研究資料庫（同意、代碼對照）。只有 admin（研究服務）可以開啟。
+// 學生服務的程式碼路徑不得匯入本檔：test/isolation.test.js 檢查匯入圖，這裡在執行期再擋一次。
 import { openDb } from './sqlite.js';
 
 export const RESEARCH_SCHEMA = `
@@ -17,13 +16,6 @@ CREATE TABLE IF NOT EXISTS codes (
   research_code TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS unlock_events (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  course_id TEXT NOT NULL,
-  actor TEXT NOT NULL,
-  evidence TEXT NOT NULL,
-  at TEXT NOT NULL
-);
 `;
 
 export function openResearchDb(file) {
@@ -33,8 +25,4 @@ export function openResearchDb(file) {
   const db = openDb(file);
   db.exec(RESEARCH_SCHEMA);
   return db;
-}
-
-export function isUnlocked(rdb, courseId) {
-  return !!rdb.prepare('SELECT 1 FROM unlock_events WHERE course_id = ? LIMIT 1').get(courseId);
 }

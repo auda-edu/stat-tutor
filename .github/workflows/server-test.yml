@@ -5,13 +5,131 @@ on:
   push:
     branches: [main]
     paths: ['server/**', 'deploy/**']
+
 jobs:
   test:
+    name: npm test（程序內）
     runs-on: ubuntu-latest
     defaults: { run: { working-directory: server } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
-        with: { node-version: '24' }
+        with: { node-version: '24.15.0' }
       - run: npm ci
       - run: npm test
+
+  compose:
+    name: docker compose（容器內）
+    runs-on: ubuntu-latest
+    env:
+      D: ${{ runner.temp }}/st
+      CF: -f docker-compose.yml -f docker-compose.ci.yml
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: '24.15.0' }
+
+      - name: 用範本產生 .env 並渲染 compose
+        working-directory: deploy
+        run: |
+          set -eu
+          cp .env.example .env
+          set_env() { if grep -q "^$1=" .env; then sed -i "s|^$1=.*|$1=$2|" .env; else echo "$1=$2" >> .env; fi; }
+          set_env HASH_PEPPER ci-pepper-0123456789abcdef
+          set_env DATA_ROOT "$D/data"
+          set_env CONTENT_PATH "$D/content"
+          set_env BACKUP_ROOT "$D/backups"
+          set_env TS_STATE_ROOT "$D/ts"
+          # 正式範本先渲染一次（不帶 CI 覆寫）
+          docker compose -f docker-compose.yml config -q
+          docker compose -f docker-compose.yml config --services
+          # CI：沒有 Tailscale key、走 http
+          set_env COOKIE_SECURE false
+          set_env STUDENT_BIND 0.0.0.0
+          set_env ADMIN_BIND 0.0.0.0
+          set_env RESEARCH_ENABLED true
+          docker compose $CF config -q
+
+      - name: 準備資料夾與權限（不同 UID、共用群組）
+        run: |
+          set -eu
+          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/ts/student $D/ts/admin $D/roster
+          sudo cp server/content.example/concepts.js $D/content/
+          sudo chown 10001:10000 $D/data/tutor $D/roster && sudo chmod 2770 $D/data/tutor $D/roster
+          sudo chown 10002:10000 $D/data/research $D/data/admin $D/backups && sudo chmod 700 $D/data/research $D/data/admin $D/backups
+
+      - name: build 映像
+        working-directory: deploy
+        run: docker compose $CF build
+
+      - name: 啟動並等待健康檢查
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF up -d
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:18787/api/health && curl -fsS http://127.0.0.1:18788/admin/api/health; then echo; break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18787/api/health
+          docker compose $CF logs student-api admin | grep sqlite_version
+
+      - name: 容器隔離檢查
+        working-directory: deploy
+        run: |
+          set -eu
+          test "$(docker compose $CF exec -T student-api id -u)" = 10001
+          test "$(docker compose $CF exec -T admin id -u)" = 10002
+          docker compose $CF exec -T student-api sh -c 'test ! -e /data/research && test ! -e /data/admin'
+          docker compose $CF exec -T student-api sh -c 'touch /app/x 2>/dev/null && exit 1 || exit 0'   # 根目錄唯讀
+          # 學生容器連不到 admin（不同 Docker 網路）
+          if docker compose $CF exec -T student-api wget -T 3 -qO- http://ts-admin:8788/admin/api/health; then echo "student 連得到 admin"; exit 1; fi
+          if docker compose $CF exec -T student-api wget -T 3 -qO- http://admin:8788/admin/api/health; then echo "student 連得到 admin"; exit 1; fi
+          echo "隔離檢查通過"
+
+      - name: 合成名單、教職員帳號、端到端檢查
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF run --rm -T -v $D/roster:/out student-api node --disable-warning=ExperimentalWarning scripts/gen-roster.js --out /out
+          sudo chmod -R a+rX $D/roster
+          docker compose $CF run --rm -T -e STAFF_PASSWORD=ci-teacher-0123456789 admin node --disable-warning=ExperimentalWarning scripts/create-staff.js teacher1 teacher
+          docker compose $CF run --rm -T -e STAFF_PASSWORD=ci-ra-0123456789 admin node --disable-warning=ExperimentalWarning scripts/create-staff.js ra1 ra
+          cd ../server
+          E2E_TEACHER=teacher1:ci-teacher-0123456789 E2E_RA=ra1:ci-ra-0123456789 node scripts/e2e-check.js --roster $D/roster --student http://127.0.0.1:18787 --admin http://127.0.0.1:18788
+
+      - name: 備份、拒絕明文正式備份、停服務還原、重啟
+        working-directory: deploy
+        run: |
+          set -eu
+          docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=synthetic backup
+          if docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=real -e BACKUP_PASSPHRASE= backup; then echo "應拒絕明文正式備份"; exit 1; fi
+          SNAP=$(sudo ls $D/backups | grep snapshot- | head -1)
+          sudo cat $D/backups/$SNAP/manifest.json
+          # 服務還在跑時，還原必須拒絕
+          if docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force; then echo "服務執行中不應還原"; exit 1; fi
+          docker compose $CF stop student-api admin
+          docker compose $CF --profile tools run --rm -T backup node --disable-warning=ExperimentalWarning scripts/restore.js /backups/$SNAP --force
+          docker compose $CF start student-api admin
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18787/api/health && break; sleep 1; done
+          node -e "
+            const b='http://127.0.0.1:18788';
+            (async()=>{const r=await fetch(b+'/admin/api/login',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({username:'teacher1',password:'ci-teacher-0123456789'})});
+            if(r.status!==200)throw new Error('login '+r.status);const ck=r.headers.get('set-cookie').split(';')[0];
+            const p=await (await fetch(b+'/admin/api/progress',{headers:{cookie:ck}})).json();console.log(JSON.stringify(p));
+            if(p.items[0].completed_students<1)throw new Error('還原後資料不見了');})().catch(e=>{console.error(e.message);process.exit(1)})"
+
+      - name: 日誌不含作答原文或帳密
+        working-directory: deploy
+        run: |
+          docker compose $CF logs student-api admin > $RUNNER_TEMP/logs.txt 2>&1
+          if grep -E '110201001|ci-teacher-|ci-ra-|ci-pepper|犯錯' $RUNNER_TEMP/logs.txt; then echo "日誌洩漏"; exit 1; fi
+          echo "日誌檢查通過"
+
+      - name: 收尾
+        if: always()
+        working-directory: deploy
+        run: |
+          docker compose $CF ps -a || true
+          docker compose $CF logs --tail 50 || true
+          docker compose $CF down || true
