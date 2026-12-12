@@ -18,6 +18,7 @@ import { serveStatic } from '@hono/node-server/serve-static';
 import { cookieOptions, cookieName } from '../core/auth.js';
 import { jsonOnlyWrites, securityHeaders, onError, readJson, limitBody } from '../core/http.js';
 import { requestLogger } from '../core/log.js';
+import { maintenanceGate } from '../core/maintenance.js';
 import { audit, isUnlocked, recordUnlock } from '../db/admin.js';
 import { staffLogin, getStaff, deleteStaffSession } from './staff.js';
 import { HttpError } from '../core/engine.js';
@@ -31,6 +32,7 @@ export function createAdminApp({ adb, rdb, getTutorDb, cfg, offered, staticRoot 
   const app = new Hono();
   app.use('*', requestLogger('admin'));
   app.use('*', securityHeaders);
+  app.use('*', maintenanceGate(cfg.maintenanceLock ?? process.env.MAINTENANCE_LOCK, '/admin/api/health'));   // 部署維護中：健康檢查以外一律 503
   app.use('/admin/api/*', jsonOnlyWrites);
   app.use('/admin/api/login', limitBody(2 * 1024));
   app.use('/admin/api/*', limitBody(1024 * 1024));

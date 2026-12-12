@@ -25,7 +25,7 @@ if [ "$1" = compose ]; then
     ps) [ -n "\${FAKE_PS_FAIL:-}" ] && exit 1
         [ -n "\${FAKE_NO_CONTAINER:-}" ] && exit 0
         for a in "$@"; do case $a in -*) ;; *) echo "id-$a" ;; esac; done; exit 0 ;;
-    up) exit 0 ;;
+    up) [ -n "\${FAKE_LOCK:-}" ] && { echo "[lock at up]"; cat "$FAKE_LOCK" 2>/dev/null; } >> "$FAKE_LOG"; exit 0 ;;
     exec) case "$*" in
             *wget*) [ -n "\${FAKE_HEALTH_FAIL:-}" ] && exit 1; exit 0 ;;
             *write-probe*) [ -n "\${FAKE_PROBE_FAIL:-}" ] && exit 1; echo '{"write_probe":"ok"}'; exit 0 ;;
@@ -62,11 +62,13 @@ function setup() {
   fs.writeFileSync(`${bin}/mv`, FAKE_MV, { mode: 0o755 });
   const log = `${base}/docker.log`;
   fs.writeFileSync(log, '');
-  return { base, data, restored, bin, log, lock: `${data}.MAINTENANCE` };
+  const lockRoot = `${base}/lock`;
+  fs.mkdirSync(lockRoot);
+  return { base, data, restored, bin, log, lockRoot, lock: `${lockRoot}/MAINTENANCE` };
 }
 
 function run(s, extra = {}, args = [s.restored]) {
-  const env = { ...process.env, DATA_ROOT: s.data, DOCKER: `${s.bin}/docker`, MV: `${s.bin}/mv`, FAKE_LOG: s.log,
+  const env = { ...process.env, DATA_ROOT: s.data, LOCK_ROOT: s.lockRoot, DOCKER: `${s.bin}/docker`, MV: `${s.bin}/mv`, FAKE_LOG: s.log, FAKE_LOCK: s.lock,
     HEALTH_TRIES: '2', HEALTH_SLEEP: '0', ...extra };
   const r = spawnSync(BASH, [fwd(SCRIPT), ...args], { env, encoding: 'utf8', timeout: 30000 });
   return { ...r, out: r.stdout + r.stderr, calls: fs.readFileSync(s.log, 'utf8') };
@@ -98,6 +100,9 @@ test('成功：容器都已 exited → 換目錄、啟動、健康檢查、寫�
   const order = ['compose stop', 'compose ps -a -q student-api', 'inspect', 'compose up -d', 'wget', 'write-probe'].map(k => r.calls.indexOf(k));
   assert.ok(order.every((x, i) => x >= 0 && (i === 0 || x > order[i - 1])), r.calls);
   assert.match(r.out, /切換完成/);
+  // 啟動時維護鎖仍在（入口 503），只多了 services=allowed
+  assert.match(r.calls, /\[lock at up\][\s\S]*phase=start[\s\S]*services=allowed/);
+  assert.ok(!fs.existsSync(`${s.lockRoot}/ops.lock.d`), '互斥鎖應釋放');
 });
 
 test('容器仍在執行（stop 後 admin 仍是 running）：中止、保留維護鎖、不換目錄', { skip }, () => {
@@ -110,7 +115,7 @@ test('容器仍在執行（stop 後 admin 仍是 running）：中止、保留維
   assert.ok(fs.existsSync(`${s.data}/tutor/MAINTENANCE`), '應用層維護鎖保留，服務無法啟動');
   assertNotSwitched(s);
   assert.match(r.out, /停在：verify-stopped/);
-  assert.match(r.out, /部署層維護鎖：.*保留/);
+  assert.match(r.out, /部署維護鎖：.*保留/);
   assert.doesNotMatch(r.calls, /compose up/);
 });
 
@@ -162,6 +167,8 @@ for (const [name, extra, phase] of [['健康檢查失敗', { FAKE_HEALTH_FAIL: '
     assert.equal(r.status, 1, r.out);
     assert.ok(fs.existsSync(s.lock));
     assert.match(read(s.lock), new RegExp(`phase=${phase}`));
+    assert.doesNotMatch(read(s.lock), /services=allowed/, '失敗後應收回啟動許可');
+    assert.ok(!fs.existsSync(`${s.lockRoot}/ops.lock.d`), '互斥鎖應釋放（維護鎖保留）');
     assert.match(r.out, new RegExp(`停在：${phase}`));
     assert.equal(read(`${s.data}/tutor/tutor.db`), 'NEW');
     const [old] = before(s);
@@ -177,7 +184,7 @@ test('預檢失敗不做任何變動：已有維護鎖、不是驗證完成的�
   fs.writeFileSync(s.lock, 'phase=rename-new\n');
   let r = run(s);
   assert.equal(r.status, 1);
-  assert.match(r.out, /已有部署層維護鎖/);
+  assert.match(r.out, /已有部署維護鎖/);
   assert.equal(read(s.lock), 'phase=rename-new\n', '別人的維護鎖不能被改');
   assert.ok(!fs.existsSync(`${s.data}/tutor/MAINTENANCE`));
   assertNotSwitched(s);
@@ -190,4 +197,55 @@ test('預檢失敗不做任何變動：已有維護鎖、不是驗證完成的�
   assert.match(r.out, /沒有 RESTORED.json/);
   assert.ok(!fs.existsSync(s.lock));
   assertNotSwitched(s);
+});
+
+// ── up.sh、排程備份與互斥鎖 ──
+const runDeploy = (s, script, args = [], extra = {}) => {
+  const env = { ...process.env, DATA_ROOT: s.data, LOCK_ROOT: s.lockRoot, DOCKER_COMPOSE: `${s.bin}/docker compose`, FAKE_LOG: s.log, ...extra };
+  const r = spawnSync(BASH, [fwd(path.join(ROOT, '..', 'deploy', script)), ...args], { env, encoding: 'utf8', timeout: 30000 });
+  return { ...r, out: r.stdout + r.stderr, calls: fs.readFileSync(s.log, 'utf8') };
+};
+
+test('up.sh：部署維護鎖存在（切換中或未完成）時拒絕，不呼叫 compose up；排程備份也略過', { skip }, () => {
+  const s = setup();
+  fs.writeFileSync(s.lock, 'phase=health\nservices=allowed\n');
+  let r = runDeploy(s, 'up.sh');
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /拒絕啟動：還原切換進行中或未完成/);
+  assert.doesNotMatch(r.calls, /compose up/);
+  r = runDeploy(s, 'backup-cron.sh');
+  assert.equal(r.status, 1, r.out);
+  assert.match(r.out, /略過備份/);
+  assert.doesNotMatch(r.calls, /run/);
+  assert.ok(!fs.existsSync(`${s.lockRoot}/ops.lock.d`));
+  fs.rmSync(s.lock);
+  r = runDeploy(s, 'up.sh', ['--init']);
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.calls, /run --rm -T backup node .*init-db\.js[\s\S]*compose up -d/);
+});
+
+test('互斥鎖：另一個部署操作進行中時 up.sh 與還原切換都拒絕；持有程序已不存在的殘留鎖自動清除', { skip }, async () => {
+  const s = setup();
+  const { spawn } = await import('node:child_process');
+  const holder = spawn(BASH, ['-c', `cd '${fwd(path.join(ROOT, '..', 'deploy'))}' && . ./ops-lock.sh && ops_acquire test-holder && echo held && sleep 20`],
+    { env: { ...process.env, LOCK_ROOT: s.lockRoot } });
+  await new Promise((res, rej) => { holder.stdout.on('data', d => String(d).includes('held') && res()); holder.on('exit', () => rej(new Error('holder exited'))); });
+  try {
+    let r = runDeploy(s, 'up.sh');
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /另一個部署操作正在進行.*test-holder/);
+    r = run(s);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /互斥鎖/);
+    assert.ok(!fs.existsSync(s.lock), '取不到互斥鎖時不應建立維護鎖');
+    assertNotSwitched(s);
+  } finally { holder.kill(); }
+  // 殘留：持有程序已不存在
+  fs.rmSync(`${s.lockRoot}/ops.lock.d`, { recursive: true, force: true });
+  fs.mkdirSync(`${s.lockRoot}/ops.lock.d`);
+  fs.writeFileSync(`${s.lockRoot}/ops.lock.d/owner`, 'pid=999999\nop=up\n');
+  const r = runDeploy(s, 'up.sh');
+  assert.equal(r.status, 0, r.out);
+  assert.match(r.out, /清除殘留的操作鎖/);
+  assert.ok(!fs.existsSync(`${s.lockRoot}/ops.lock.d`));
 });

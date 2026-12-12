@@ -98,6 +98,16 @@ test('compose：記憶體上限合計不超過 1 GB（backup 與 restore 不會�
   assert.ok(total <= 1024, `合計 ${total} MB`);
 });
 
+test('compose：部署維護鎖在資料目錄之外、唯讀掛進 student-api、admin、backup；服務要求資料已存在', () => {
+  for (const svc of ['student-api', 'admin', 'backup']) {
+    const b = block(svc);
+    assert.match(b, /\$\{LOCK_ROOT:-[^}]+\}:\/lock:ro/, svc);
+    assert.match(b, /MAINTENANCE_LOCK:\s*\/lock\/MAINTENANCE/, svc);
+    assert.ok(!/DATA_ROOT[^\n]*:\/lock/.test(b), `${svc}：鎖不可在資料目錄內`);
+  }
+  for (const svc of ['student-api', 'admin']) assert.match(block(svc), /REQUIRE_DATA:\s*"true"/, svc);
+});
+
 test('compose：restore 服務不掛任何資料卷、不連網路', () => {
   const r = block('restore');
   assert.ok(!/\/data\b|DATA_ROOT/.test(r), 'restore 不應掛資料卷');

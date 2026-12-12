@@ -9,6 +9,9 @@
 #   student-api 不掛 research、admin 資料夾；兩個服務用不同 UID，只共用 tutor 資料夾的群組。
 # 記憶體上限合計 1 GB：ts-student 128 + student-api 384 + ts-admin 128 + admin 256 + backup 或 restore（需要時才跑，不同時）128 MB。
 # 不掛 Docker socket；應用容器根目錄唯讀、cap_drop ALL、no-new-privileges。
+# 啟動與更新只用 ./up.sh（與排程備份、還原切換共用互斥鎖）。部署維護鎖 LOCK_ROOT/MAINTENANCE 在資料目錄之外，
+#   唯讀掛進 student-api、admin、backup（/lock）：存在時服務拒絕啟動、對外回 503、備份拒絕。
+#   REQUIRE_DATA=true：資料庫不存在時服務拒絕啟動（不自動建立空庫；首次部署用 ./up.sh --init）。
 name: stat-tutor
 
 x-app: &app
@@ -66,9 +69,12 @@ services:
       MODEL_TIMEOUT_MS: ${MODEL_TIMEOUT_MS:-30000}
       DAILY_LIMIT_PER_STUDENT: ${DAILY_LIMIT_PER_STUDENT:-200}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
+      REQUIRE_DATA: "true"
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${CONTENT_PATH:-/volume1/stat-tutor/content}:/content:ro
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
     mem_limit: 384m
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8787/api/health"]
@@ -109,10 +115,13 @@ services:
       OFFERED: ${OFFERED:-p:pre}
       RESEARCH_ENABLED: ${RESEARCH_ENABLED:-false}
       COOKIE_SECURE: ${COOKIE_SECURE:-true}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
+      REQUIRE_DATA: "true"
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
     mem_limit: 256m
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8788/admin/api/health"]
@@ -120,7 +129,7 @@ services:
       timeout: 5s
       retries: 3
 
-  # 備份：docker compose --profile tools run --rm backup（排程由 NAS 的 cron 呼叫）
+  # 備份：由 ./backup-cron.sh 執行（排程由 NAS 的 cron 呼叫）；首次部署的 ./up.sh --init 也用它建立空資料庫
   backup:
     <<: *app
     restart: "no"
@@ -134,11 +143,13 @@ services:
       ADMIN_DB_PATH: /data/admin/admin.db
       BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
       DATA_CLASSIFICATION: ${DATA_CLASSIFICATION:-real}
+      MAINTENANCE_LOCK: /lock/MAINTENANCE
     volumes:
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/tutor:/data/tutor
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/research:/data/research
       - ${DATA_ROOT:-/volume1/stat-tutor/data}/admin:/data/admin
       - ${BACKUP_ROOT:-/volume1/stat-tutor/backups}:/backups
+      - ${LOCK_ROOT:-/volume1/stat-tutor/lock}:/lock:ro
     mem_limit: 128m
 
   # 還原：只還原到 RESTORE_ROOT 底下的新目錄並驗證，不掛任何資料卷（碰不到使用中的資料）。

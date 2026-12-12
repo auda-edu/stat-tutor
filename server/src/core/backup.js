@@ -3,7 +3,7 @@
 // 快照：先對每個資料庫各開一條連線並 BEGIN IMMEDIATE（取得寫入鎖，其他寫入者暫停等待），
 // 全部鎖到之後才逐一 online backup，最後一起放鎖。所以所有庫的快照對應同一個時間點。
 // 寫入者被擋的時間約等於備份耗時（小型資料庫為毫秒級）；它們的 busy_timeout 是 5 秒。
-// 維護中（tutor 資料夾有 MAINTENANCE）時拒絕備份。
+// 維護中（部署層維護鎖或 tutor 資料夾的 MAINTENANCE）時拒絕備份。
 //
 // manifest 必須恰好包含一組完整檔案（EXPECTED_DBS 每個一次，不多不少）。
 //
@@ -20,7 +20,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import crypto from 'node:crypto';
 import { DatabaseSync, backup } from 'node:sqlite';
-import { assertNotInMaintenance } from './maintenance.js';
+import { assertNotInMaintenance, assertNoDeployLock } from './maintenance.js';
 
 const MAGIC = Buffer.from('STB1');
 export const EXPECTED_DBS = ['tutor', 'research', 'admin'];
@@ -68,6 +68,7 @@ export async function snapshot(dbs, outRoot, { passphrase = '', keepDays = 30, d
   const names = Object.keys(dbs).sort();
   if (names.join() !== [...EXPECTED_DBS].sort().join()) throw new Error(`快照必須恰好包含 ${EXPECTED_DBS.join('、')}`);
   for (const n of names) if (!fs.existsSync(dbs[n])) throw new Error(`找不到 ${n} 資料庫：${dbs[n]}`);
+  assertNoDeployLock();
   assertNotInMaintenance(dbs.tutor);
   const dir = path.join(outRoot, `snapshot-${stamp()}`);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

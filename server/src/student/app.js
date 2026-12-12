@@ -6,6 +6,7 @@ import { TutorEngine } from '../core/engine.js';
 import { studentLogin, getStudentSession, deleteStudentSession, cookieOptions, cookieName } from '../core/auth.js';
 import { jsonOnlyWrites, securityHeaders, onError, readJson, limitBody } from '../core/http.js';
 import { requestLogger, opsLog } from '../core/log.js';
+import { maintenanceGate } from '../core/maintenance.js';
 
 export function createStudentApp({ db, content, model, cfg, authProvider, offered, staticRoot }) {
   const engine = new TutorEngine({ db, content, model, cfg, offered });
@@ -13,6 +14,7 @@ export function createStudentApp({ db, content, model, cfg, authProvider, offere
   const app = new Hono();
   app.use('*', requestLogger('student'));
   app.use('*', securityHeaders);
+  app.use('*', maintenanceGate(cfg.maintenanceLock ?? process.env.MAINTENANCE_LOCK, '/api/health'));   // 部署維護中：健康檢查以外一律 503
   app.use('/api/*', jsonOnlyWrites);
   app.use('/api/login', limitBody(2 * 1024));
   app.use('/api/*', limitBody(16 * 1024));

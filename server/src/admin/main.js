@@ -1,4 +1,4 @@
-// admin 進入點。單一實例（admin.db 租約），維護中拒絕啟動。
+// admin 進入點。單一實例（admin.db 租約），維護中拒絕啟動（部署層與應用層維護鎖）。REQUIRE_DATA=true 時三個庫都必須已存在。
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +10,7 @@ import { openResearchDb } from '../db/research.js';
 import { openAdminDb } from '../db/admin.js';
 import { parseOffered } from '../core/content.js';
 import { acquireLease, startHeartbeat, releaseLease } from '../core/lease.js';
-import { assertNotInMaintenance } from '../core/maintenance.js';
+import { assertNotInMaintenance, assertDeployLockAllowsStart, assertDataPresent } from '../core/maintenance.js';
 import { opsLog } from '../core/log.js';
 import { createAdminApp } from './app.js';
 
@@ -21,12 +21,13 @@ const fail = (error, detail) => { opsLog({ evt: 'start', service: 'admin', error
 
 const cfg = loadAdminConfig();
 requirePepper(cfg);
-try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { fail('maintenance', e.message); }
+try { assertDeployLockAllowsStart(); assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { fail('maintenance', e.message); }
+try { assertDataPresent([cfg.tutorDbPath, cfg.researchDbPath, cfg.adminDbPath]); } catch (e) { fail('data_missing', e.message); }
 let adb, rdb;
 try { adb = openAdminDb(cfg.adminDbPath); rdb = openResearchDb(cfg.researchDbPath); } catch (e) { fail('schema', e.message); }
 let instanceId;
 try { instanceId = acquireLease(adb, ADMIN_LEASE, { leaseMs: cfg.leaseMs }); } catch (e) { fail('lease_held', e.message); }
-try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { releaseLease(adb, ADMIN_LEASE, instanceId); fail('maintenance', e.message); }
+try { assertDeployLockAllowsStart(); assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { releaseLease(adb, ADMIN_LEASE, instanceId); fail('maintenance', e.message); }
 const hb = startHeartbeat(adb, ADMIN_LEASE, instanceId, cfg.leaseMs, {
   onLost: () => { opsLog({ evt: 'lease', service: 'admin', error: 'lease_lost' }); process.exit(1); },
   onBusy: () => opsLog({ evt: 'lease', service: 'admin', error: 'heartbeat_busy' }),

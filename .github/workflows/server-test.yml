@@ -40,6 +40,7 @@ jobs:
           set_env CONTENT_PATH "$D/content"
           set_env BACKUP_ROOT "$D/backups"
           set_env RESTORE_ROOT "$D/restore"
+          set_env LOCK_ROOT "$D/lock"
           set_env TS_STATE_ROOT "$D/ts"
           # 正式範本先渲染一次（不帶 CI 覆寫）
           docker compose -f docker-compose.yml config -q
@@ -54,7 +55,7 @@ jobs:
       - name: 準備資料夾與權限（不同 UID、共用群組）
         run: |
           set -eu
-          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/restore $D/ts/student $D/ts/admin $D/roster
+          sudo mkdir -p $D/data/tutor $D/data/research $D/data/admin $D/content $D/backups $D/restore $D/lock $D/ts/student $D/ts/admin $D/roster
           sudo cp server/content.example/concepts.js $D/content/
           sudo chown 10001:10000 $D/data/tutor $D/roster && sudo chmod 2770 $D/data/tutor $D/roster
           sudo chown 10002:10000 $D/data/research $D/data/admin $D/backups $D/restore && sudo chmod 700 $D/data/research $D/data/admin $D/backups $D/restore
@@ -63,11 +64,16 @@ jobs:
         working-directory: deploy
         run: docker compose $CF build
 
-      - name: 啟動並等待健康檢查（逾時明確判失敗）
+      - name: 資料庫不存在時拒絕啟動；以 up.sh --init 首次啟動並等待健康檢查（逾時明確判失敗）
         working-directory: deploy
         run: |
           set -eu
-          docker compose $CF up -d
+          docker compose $CF up -d student-api
+          sleep 4
+          docker compose $CF logs student-api | grep '"error":"data_missing"'
+          docker compose $CF stop student-api
+          sudo sh -c "test -z \"\$(ls -A $D/data/tutor)\""   # 沒有建立空庫
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh --init
           wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
           wait_ok http://127.0.0.1:18787/api/health
           wait_ok http://127.0.0.1:18788/admin/api/health
@@ -101,7 +107,7 @@ jobs:
         working-directory: deploy
         run: |
           set -eu
-          docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=synthetic backup
+          sudo DOCKER_COMPOSE="docker compose $CF" ./backup-cron.sh
           if docker compose $CF --profile tools run --rm -T -e DATA_CLASSIFICATION=real -e BACKUP_PASSPHRASE= backup; then echo "應拒絕明文正式備份"; exit 1; fi
           SNAP=$(sudo ls $D/backups | grep snapshot- | head -1)
           echo "SNAP=$SNAP" >> "$GITHUB_ENV"
@@ -130,7 +136,7 @@ jobs:
           sudo test -f $D/restore/$NAME/RESTORED.json
           curl -fsS http://127.0.0.1:18787/api/health   # 服務沒有受影響
 
-      - name: 切換腳本：stop 無效、容器仍在執行 → 中止並保留維護鎖
+      - name: 切換腳本：stop 無效、容器仍在執行 → 中止，維護鎖保留，執行中的入口回 503
         working-directory: deploy
         run: |
           set -eu
@@ -140,12 +146,19 @@ jobs:
           if sudo DOCKER_COMPOSE=$RUNNER_TEMP/dc-nostop ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch1.txt 2>&1; then cat $RUNNER_TEMP/switch1.txt; echo "應中止"; exit 1; fi
           cat $RUNNER_TEMP/switch1.txt
           grep -q "的狀態是 'running'" $RUNNER_TEMP/switch1.txt
-          test -e $D/data.MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE && sudo test -d $RESTORED
+          test -e $D/lock/MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE && sudo test -d $RESTORED
           ls -d $D/data.before-* 2>/dev/null && { echo "不應換目錄"; exit 1; } || true
-          # 依手冊放棄這次切換
-          sudo rm -f $D/data/tutor/MAINTENANCE $D/data.MAINTENANCE
+          # 部署維護鎖存在：仍在執行的服務對業務請求回 503，健康檢查照常
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"login":"x","token":"y"}' http://127.0.0.1:18787/api/login)" = 503
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"username":"x","password":"y"}' http://127.0.0.1:18788/admin/api/login)" = 503
+          curl -fsS http://127.0.0.1:18787/api/health
+          # 切換未完成：up.sh 拒絕
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh; then echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          # 依手冊放棄這次切換；解鎖後入口立即恢復（不需重啟）
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"login":"x","token":"y"}' http://127.0.0.1:18787/api/login)" != 503
 
-      - name: 切換腳本：容器狀態不明 → 中止；維護期間服務拒絕啟動；依手冊放棄
+      - name: 切換腳本：容器狀態不明 → 中止；維護期間服務拒絕啟動、up.sh 拒絕；依手冊放棄
         working-directory: deploy
         run: |
           set -eu
@@ -153,27 +166,85 @@ jobs:
           if sudo DOCKER_COMPOSE="docker compose $CF" ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch2.txt 2>&1; then cat $RUNNER_TEMP/switch2.txt; echo "應中止"; exit 1; fi
           cat $RUNNER_TEMP/switch2.txt
           grep -q "找不到 admin 的容器（狀態不明）" $RUNNER_TEMP/switch2.txt
-          test -e $D/data.MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE
-          # 應用層維護鎖存在時，student-api 拒絕啟動
+          test -e $D/lock/MAINTENANCE && sudo test -e $D/data/tutor/MAINTENANCE
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh > $RUNNER_TEMP/up.txt 2>&1; then cat $RUNNER_TEMP/up.txt; echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          cat $RUNNER_TEMP/up.txt
+          # 直接 docker compose up（不受支援的方式）也會被服務本身拒絕
           docker compose $CF up -d --no-recreate student-api
           sleep 5
           docker compose $CF logs student-api | grep '"error":"maintenance"'
           if curl -fsS http://127.0.0.1:18787/api/health; then echo "維護期間不應啟動"; exit 1; fi
-          # 依手冊放棄：移除兩個維護鎖、重新啟動
-          sudo rm -f $D/data/tutor/MAINTENANCE $D/data.MAINTENANCE
-          docker compose $CF up -d
+          docker compose $CF stop student-api
+          # 依手冊放棄：移除兩個維護鎖，用 up.sh 啟動
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh
           wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
           wait_ok http://127.0.0.1:18787/api/health
           wait_ok http://127.0.0.1:18788/admin/api/health
 
-      - name: 切換成功：停機、確認 exited、換目錄、啟動、兩種 UID 寫入探測，之後新登入與新作答
+      - name: 切換驗證失敗（admin 寫入探測失敗）：驗證期間入口不接受任何業務寫入，失敗後維持關閉與維護鎖
         working-directory: deploy
         run: |
           set -eu
-          sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED
-          test ! -e $D/data.MAINTENANCE
+          NAME=$(basename $RESTORED)
+          # 讓 admin 的寫入探測失敗：還原資料的 research.db 放一個同名 view（探測表無法寫入）
+          docker compose $CF --profile tools run --rm -T --entrypoint node restore -e "new (require('node:sqlite').DatabaseSync)('/restore/$NAME/research/research.db').exec('CREATE VIEW ops_write_probe AS SELECT 1 AS id')"
+          NODE=$(command -v node)
+          q() { sudo $NODE -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true}); console.log(process.argv.slice(2).map(t=>d.prepare('SELECT COUNT(*) n FROM '+t).get().n).join(' '))" "$@"; }
+          BEFORE_T=$(q $RESTORED/tutor/tutor.db students student_sessions sessions)
+          BEFORE_A=$(q $RESTORED/admin/admin.db staff_sessions audit_log)
+          # 業務請求：維護鎖出現後才開始送，只記錄送出前後鎖都存在的回應（有效的學生一次性密碼與教師帳密）
+          L=$(sed -n 4p $D/roster/roster.csv | cut -d, -f1); T=$(sed -n 4p $D/roster/roster.csv | cut -d, -f2)
+          rm -f $RUNNER_TEMP/hammer.txt $RUNNER_TEMP/hammer-stop; touch $RUNNER_TEMP/hammer.txt
+          (
+            while [ ! -e $D/lock/MAINTENANCE ] && [ ! -e $RUNNER_TEMP/hammer-stop ]; do sleep 0.05; done
+            while [ ! -e $RUNNER_TEMP/hammer-stop ]; do
+              pre=0; [ -e $D/lock/MAINTENANCE ] && pre=1
+              s=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d "{\"login\":\"$L\",\"token\":\"$T\"}" http://127.0.0.1:18787/api/login || true)
+              a=$(curl -s -m 3 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"username":"teacher1","password":"ci-teacher-0123456789"}' http://127.0.0.1:18788/admin/api/login || true)
+              [ "$pre" = 1 ] && [ -e $D/lock/MAINTENANCE ] && echo "$s $a" >> $RUNNER_TEMP/hammer.txt
+              sleep 0.1
+            done
+          ) &
+          HAMMER=$!
+          if sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED > $RUNNER_TEMP/switch3.txt 2>&1; then cat $RUNNER_TEMP/switch3.txt; echo "應失敗"; exit 1; fi
+          sleep 2   # 失敗後（服務已停、鎖仍在）再多送幾次
+          touch $RUNNER_TEMP/hammer-stop; wait $HAMMER
+          cat $RUNNER_TEMP/switch3.txt
+          grep -q "admin 寫入探測失敗" $RUNNER_TEMP/switch3.txt
+          grep -q '"write_probe":"ok","uid":10001' $RUNNER_TEMP/switch3.txt   # student 探測先通過（服務確實已啟動）
+          echo "業務請求回應（學生 管理）："; sort $RUNNER_TEMP/hammer.txt | uniq -c
+          test -s $RUNNER_TEMP/hammer.txt
+          if grep -vE '^(503|000) (503|000)$' $RUNNER_TEMP/hammer.txt; then echo "維護期間入口接受了請求"; exit 1; fi
+          grep -qE '^503 ' $RUNNER_TEMP/hammer.txt && grep -qE ' 503$' $RUNNER_TEMP/hammer.txt   # 兩個服務啟動中時確實回 503
+          # 失敗後：維護鎖保留且已收回啟動許可、服務停止、入口關閉
+          test -e $D/lock/MAINTENANCE && ! grep -q 'services=allowed' $D/lock/MAINTENANCE
+          if curl -fsS -m 3 http://127.0.0.1:18787/api/health; then echo "失敗後入口應關閉"; exit 1; fi
+          if sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh; then echo "維護鎖存在時 up.sh 應拒絕"; exit 1; fi
+          # 還原資料（現在是 DATA_ROOT）沒有任何業務寫入；只有可辨識的探測資料
+          test "$(q $D/data/tutor/tutor.db students student_sessions sessions)" = "$BEFORE_T"
+          test "$(q $D/data/admin/admin.db staff_sessions audit_log)" = "$BEFORE_A"
+          sudo $NODE -e "const d=new (require('node:sqlite').DatabaseSync)(process.argv[1],{readOnly:true}); const r=d.prepare('SELECT kind, service FROM ops_write_probe').all(); console.log(r); if (r.length!==1||r[0].kind!=='restore-switch-write-probe') process.exit(1)" $D/data/tutor/tutor.db
+          # 依手冊回到還原前
           OLD=$(ls -d $D/data.before-*)
-          sudo test -e $OLD/tutor/MAINTENANCE && sudo test -f $D/data/RESTORED.json && sudo test ! -e $RESTORED
+          sudo mv $D/data $D/restore/failed-$NAME && sudo mv $OLD $D/data
+          sudo rm -f $D/data/tutor/MAINTENANCE $D/lock/MAINTENANCE
+          sudo DOCKER_COMPOSE="docker compose $CF" ./up.sh
+          wait_ok() { for i in $(seq 1 60); do curl -fsS "$1" >/dev/null 2>&1 && return 0; sleep 1; done; echo "健康檢查逾時：$1"; return 1; }
+          wait_ok http://127.0.0.1:18787/api/health
+          wait_ok http://127.0.0.1:18788/admin/api/health
+
+      - name: 切換成功：入口在驗證通過後才恢復；兩種 UID 寫入探測，之後新登入與新作答
+        working-directory: deploy
+        run: |
+          set -eu
+          OUT=$(docker compose $CF --profile tools run --rm -T restore /backups/$SNAP)
+          NAME=$(echo "$OUT" | head -1 | sed -n 's/.*"name":"\([^"]*\)".*/\1/p')
+          RESTORED2=$D/restore/$NAME
+          sudo DOCKER_COMPOSE="docker compose $CF" HEALTH_SLEEP=1 ./restore-switch.sh $RESTORED2
+          test ! -e $D/lock/MAINTENANCE && test ! -e $D/lock/ops.lock.d
+          OLD=$(ls -d $D/data.before-*)
+          sudo test -e $OLD/tutor/MAINTENANCE && sudo test -f $D/data/RESTORED.json && sudo test ! -e $RESTORED2
           sudo sh -c "stat -c '%n %u:%g %a' $D/data $D/data/* $D/data/*/*"
           for f in $D/data/tutor/tutor.db $D/data/research/research.db $D/data/admin/admin.db; do
             test "$(sudo stat -c '%g %a' $f)" = "10000 660" || { echo "權限不符：$f"; exit 1; }

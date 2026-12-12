@@ -1,6 +1,6 @@
 // student-api 進入點。設定裡沒有 research.db／admin.db 路徑。
 // 原型只允許單一實例（受控的單一容器）：同一交易內取得 tutor.db 租約並做啟動清理；另一個實例仍有心跳時拒絕啟動。
-// 維護中（還原期間）拒絕啟動：取得租約前後各檢查一次維護鎖。
+// 維護中拒絕啟動：取得租約前後各檢查一次部署層與應用層維護鎖。REQUIRE_DATA=true 時 tutor.db 必須已存在。
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { serve } from '@hono/node-server';
@@ -11,7 +11,7 @@ import { loadContent, parseOffered } from '../core/content.js';
 import { createModel } from '../core/model.js';
 import { createAuthProvider } from '../core/auth.js';
 import { startHeartbeat, releaseLease } from '../core/lease.js';
-import { assertNotInMaintenance } from '../core/maintenance.js';
+import { assertNotInMaintenance, assertDeployLockAllowsStart, assertDataPresent } from '../core/maintenance.js';
 import { LEASE_NAME } from '../core/engine.js';
 import { opsLog } from '../core/log.js';
 import { createStudentApp } from './app.js';
@@ -23,7 +23,8 @@ const fail = (error, detail) => { opsLog({ evt: 'start', service: 'student', err
 
 const cfg = loadStudentConfig();
 requirePepper(cfg);
-try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { fail('maintenance', e.message); }
+try { assertDeployLockAllowsStart(); assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { fail('maintenance', e.message); }
+try { assertDataPresent([cfg.tutorDbPath]); } catch (e) { fail('data_missing', e.message); }
 let db;
 try { db = openTutorDb(cfg.tutorDbPath); } catch (e) { fail('schema', e.message); }
 const content = await loadContent(cfg.contentDir);
@@ -37,7 +38,7 @@ const { app, engine } = createStudentApp({
 
 let instanceId;
 try { ({ instanceId } = engine.startup({ leaseMs: cfg.leaseMs })); } catch (e) { fail('lease_held', e.message); }
-try { assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { releaseLease(db, LEASE_NAME, instanceId); fail('maintenance', e.message); }
+try { assertDeployLockAllowsStart(); assertNotInMaintenance(cfg.tutorDbPath); } catch (e) { releaseLease(db, LEASE_NAME, instanceId); fail('maintenance', e.message); }
 const hb = startHeartbeat(db, LEASE_NAME, instanceId, cfg.leaseMs, {
   onLost: () => { opsLog({ evt: 'lease', service: 'student', error: 'lease_lost' }); process.exit(1); },
   onBusy: () => opsLog({ evt: 'lease', service: 'student', error: 'heartbeat_busy' }),

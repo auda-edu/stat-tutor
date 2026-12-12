@@ -217,17 +217,26 @@ test('結構版本不符的快照拒絕還原', async () => {
   assert.ok(!fs.existsSync(out));
 });
 
-test('寫入探測：真的寫入（WAL 增加），資料與結構版本不變', async () => {
+test('寫入探測：只寫入可辨識的探測表，業務資料與結構版本不變', async () => {
   const { paths, rdb, adb } = await populated();
-  for (const d of [rdb, adb]) d.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-  const size = f => fs.existsSync(f + '-wal') ? fs.statSync(f + '-wal').size : 0;
-  const before = { research: size(paths.research), admin: size(paths.admin) };
+  const tables = f => { const d = new DatabaseSync(f, { readOnly: true }); try { return d.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name); } finally { d.close(); } };
+  const before = { research: tables(paths.research), admin: tables(paths.admin), codes: count(paths.research, 'SELECT COUNT(*) n FROM codes'), audit: count(paths.admin, 'SELECT COUNT(*) n FROM audit_log') };
   const r = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'scripts/write-probe.js'], { cwd: ROOT, encoding: 'utf8',
     env: { ...process.env, STAT_TUTOR_SERVICE: 'admin', RESEARCH_DB_PATH: paths.research, ADMIN_DB_PATH: paths.admin } });
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /"write_probe":"ok"/);
-  assert.ok(size(paths.research) > before.research && size(paths.admin) > before.admin, 'WAL 應有新的寫入');
-  assert.equal(count(paths.research, 'SELECT COUNT(*) n FROM codes'), 1);
+  for (const f of [paths.research, paths.admin]) {
+    const d = new DatabaseSync(f, { readOnly: true });
+    const rows = d.prepare('SELECT kind, service FROM ops_write_probe').all().map(x => ({ ...x }));
+    assert.deepEqual(rows, [{ kind: 'restore-switch-write-probe', service: 'admin' }]);
+    assert.equal(d.prepare('PRAGMA user_version').get().user_version > 0, true);
+    d.close();
+  }
+  assert.deepEqual(tables(paths.research), [...before.research, 'ops_write_probe'].sort());
+  assert.deepEqual(tables(paths.admin), [...before.admin, 'ops_write_probe'].sort());
+  assert.equal(count(paths.research, 'SELECT COUNT(*) n FROM codes'), before.codes);
+  assert.equal(count(paths.admin, 'SELECT COUNT(*) n FROM audit_log'), before.audit);
+  rdb.close(); adb.close();
   const bad = spawnSync(process.execPath, ['--disable-warning=ExperimentalWarning', 'scripts/write-probe.js'], { cwd: ROOT, encoding: 'utf8',
     env: { ...process.env, STAT_TUTOR_SERVICE: 'student', TUTOR_DB_PATH: path.join(tmpDir(), 'nope', 'tutor.db') } });
   assert.equal(bad.status, 1);

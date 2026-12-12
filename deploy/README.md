@@ -42,7 +42,8 @@ cd /volume1/stat-tutor && git clone https://github.com/auda-edu/stat-tutor.git a
 cd app && git checkout <要部署的 commit>
 
 # 2. 資料夾與權限
-sudo mkdir -p /volume1/stat-tutor/{data/tutor,data/research,data/admin,content,backups,restore,tailscale/student,tailscale/admin}
+sudo mkdir -p /volume1/stat-tutor/{data/tutor,data/research,data/admin,content,backups,restore,lock,tailscale/student,tailscale/admin}
+#   lock：部署鎖（root 擁有、755，唯讀掛進服務；不要放在 data 底下）
 sudo chown 10001:10000 /volume1/stat-tutor/data/tutor && sudo chmod 2770 /volume1/stat-tutor/data/tutor
 sudo chown 10002:10000 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups /volume1/stat-tutor/restore
 sudo chmod 700 /volume1/stat-tutor/data/research /volume1/stat-tutor/data/admin /volume1/stat-tutor/backups /volume1/stat-tutor/restore
@@ -59,7 +60,7 @@ cp deploy/.env.example deploy/.env && chmod 600 deploy/.env
 cd deploy
 sudo docker compose config -q
 sudo docker compose build
-sudo docker compose up -d
+sudo ./up.sh --init        # 首次：建立三個空資料庫後啟動。之後一律用 sudo ./up.sh（不要直接 docker compose up）
 sudo docker compose logs --tail 20 student-api admin   # 啟動日誌含 sqlite_version（應為 3.51.3 以上）
 sudo docker compose logs ts-student ts-admin            # 確認兩個節點已加入 tailnet
 ```
@@ -131,39 +132,40 @@ cd deploy
 sudo ./restore-switch.sh /volume1/stat-tutor/restore/restored-<時間>
 ```
 
-以 **Docker 的容器狀態**判斷服務是否停止，不看應用層租約。步驟：
+以 **Docker 的容器狀態**判斷服務是否停止，不看應用層租約；從建立維護鎖到驗證通過，**入口一直對業務請求回 503**。步驟：
 
-1. 預檢（不做任何變動）：還原目錄有 `RESTORED.json` 與三個資料庫、與 `DATA_ROOT` 在同一個檔案系統、沒有未完成的切換。
-2. 建立部署層維護鎖 `<DATA_ROOT>.MAINTENANCE`（例如 `/volume1/stat-tutor/data.MAINTENANCE`，放在資料目錄旁邊，換目錄後仍在）。內容記錄目前階段 `phase=`。存在期間排程備份會略過、再次執行切換會被拒絕。
-3. 在現行資料寫入應用層維護鎖 `data/tutor/MAINTENANCE`：服務若被意外啟動會拒絕啟動，備份也會拒絕。換下後這個鎖留在舊目錄，舊資料不會被誤用。
+1. 預檢（不做任何變動）：取得部署操作互斥鎖；還原目錄有 `RESTORED.json` 與三個資料庫、與 `DATA_ROOT` 在同一個檔案系統、沒有未完成的切換。
+2. 建立部署維護鎖 `lock/MAINTENANCE`（資料目錄之外，換目錄後仍在）。內容記錄目前階段 `phase=`。從這一刻起，執行中的服務對健康檢查以外的請求回 503；`up.sh`、排程備份、另一次切換都拒絕。
+3. 在現行資料寫入應用層維護鎖 `data/tutor/MAINTENANCE`。換下後這個鎖留在舊目錄，舊資料不會被誤用。
 4. `docker compose stop student-api admin`；有備份容器正在執行就中止。
 5. 用 `docker compose ps -a -q` 與 `docker inspect` 確認兩個容器都是 `exited`。查不到、找不到容器、或任何其他狀態，一律中止。
 6. 目錄 rename：`data` → `data.before-<時間>`，`restored-<時間>` → `data`。
-7. `docker compose up -d student-api admin`，在容器內做健康檢查，再在兩個容器內各跑一次寫入探測（`scripts/write-probe.js`，以各自的 UID 對 tutor.db／research.db、admin.db 寫入一筆不改變資料的交易）。
-8. 全部通過才刪除 `<DATA_ROOT>.MAINTENANCE`。舊目錄 `data.before-<時間>` 保留，人工確認無誤後再刪。
+7. 在維護鎖加上 `services=allowed`（只允許服務啟動，入口仍回 503），`docker compose up -d student-api admin`。只從容器內做健康檢查，再在兩個容器內各跑一次寫入探測（`scripts/write-probe.js`，以各自的 UID 在 tutor.db／research.db、admin.db 的 `ops_write_probe` 表各寫一筆 `kind='restore-switch-write-probe'`；業務程式與匯出都不讀這個表）。
+8. 全部通過才刪除維護鎖，入口在這一刻恢復（服務不需重啟）。舊目錄 `data.before-<時間>` 保留，人工確認無誤後再刪。
 
-任何一步失敗：**不解除維護鎖**，以非零結束，並印出停在哪一步、`DATA_ROOT`／舊目錄／還原目錄各自目前是什麼、兩個容器的狀態，以及對應的人工復原指令。第 7 步失敗時會先嘗試停止服務。
+任何一步失敗：**不解除維護鎖**（入口維持 503、服務無法啟動），以非零結束，並印出停在哪一步、`DATA_ROOT`／舊目錄／還原目錄各自目前是什麼、兩個容器的狀態，以及對應的人工復原指令。第 7 步失敗時先收回 `services=allowed`，再停止服務。
 
 還原後須重套撤回清單（撤回流程在第 2 階段實作）。
 
 ### 還原切換失敗時的人工復原
 
-`restore-switch.sh` 失敗時印出的「目前狀態」就是依據；也可以自己看 `<DATA_ROOT>.MAINTENANCE` 的 `phase=`，以及三個目錄是否存在（還原資料的目錄裡有 `RESTORED.json`）。原則：
+`restore-switch.sh` 失敗時印出的「目前狀態」就是依據；也可以自己看 `lock/MAINTENANCE` 的 `phase=`，以及三個目錄是否存在（還原資料的目錄裡有 `RESTORED.json`）。原則：
 
-- **先不要啟動服務**，也不要刪任何目錄。兩份資料（舊目錄與還原目錄）都是完整的，只是位置不同；切換從頭到尾只做目錄 rename，不刪除、不覆寫任何資料庫檔。
+- **先不要啟動服務**，也不要刪任何目錄。兩份資料（舊目錄與還原目錄）都是完整的，只是位置不同；切換從頭到尾只做目錄 rename，不刪除、不覆寫任何資料庫檔。維護鎖在的期間入口一律 503，不會有使用者寫入。
 - 停在 `precheck`：沒有任何變動。
-- 停在 `lock`、`app-lock`、`stop`、`verify-stopped`、或 `rename-old` 且 `DATA_ROOT` 仍存在：資料目錄沒有換過。要放棄：刪除 `data/tutor/MAINTENANCE` 與 `<DATA_ROOT>.MAINTENANCE`，`docker compose up -d`。要重試：確認兩個容器都已停止，刪除 `<DATA_ROOT>.MAINTENANCE`（`data/tutor/MAINTENANCE` 留著無妨）後重新執行。
+- 停在 `lock`、`app-lock`、`stop`、`verify-stopped`、或 `rename-old` 且 `DATA_ROOT` 仍存在：資料目錄沒有換過。要放棄：刪除 `data/tutor/MAINTENANCE` 與 `lock/MAINTENANCE`，`sudo ./up.sh`。要重試：確認兩個容器都已停止，刪除 `lock/MAINTENANCE`（`data/tutor/MAINTENANCE` 留著無妨）後重新執行。
 - 停在 `rename-new`（`DATA_ROOT` 不存在，舊資料在 `data.before-<時間>`）：
-  - 回到還原前：`mv data.before-<時間> data`，再刪 `data/tutor/MAINTENANCE` 與 `<DATA_ROOT>.MAINTENANCE`，`docker compose up -d`。
-  - 或完成切換：`mv restore/restored-<時間> data`，`docker compose up -d`，自己做健康檢查與一次新寫入，再刪 `<DATA_ROOT>.MAINTENANCE`。
-  - 若 `DATA_ROOT` 被建立成空目錄（有人在這期間啟動了容器，Docker 會自動建立掛載點），先 `docker compose stop`、確認那是空目錄後移開，再做上面的動作。
-- 停在 `start`、`health`、`write-probe`（`DATA_ROOT` 已是還原資料）：用 `docker compose logs student-api admin` 找原因。要回到還原前：`docker compose stop student-api admin`，確認都是 exited，`mv data restore/restored-<時間>`、`mv data.before-<時間> data`，刪 `data/tutor/MAINTENANCE`，`docker compose up -d`，確認舊資料正常後再刪 `<DATA_ROOT>.MAINTENANCE`。
+  - 回到還原前：`mv data.before-<時間> data`，再刪 `data/tutor/MAINTENANCE` 與 `lock/MAINTENANCE`，`sudo ./up.sh`。
+  - 或完成切換：`mv restore/restored-<時間> data`；在 `lock/MAINTENANCE` 加一行 `services=allowed`，`docker compose up -d student-api admin`；從容器內做健康檢查（`docker compose exec -T student-api wget -qO- http://127.0.0.1:8787/api/health`，admin 為 8788 `/admin/api/health`）與寫入探測（`docker compose exec -T <服務> node scripts/write-probe.js`）；通過後刪 `lock/MAINTENANCE`。
+  - 若 `DATA_ROOT` 被建立成空目錄（有人在這期間啟動了容器，Docker 會自動建立掛載點；服務會因 `data_missing` 拒絕啟動），先 `docker compose stop`、確認那是空目錄後移開，再做上面的動作。
+- 停在 `start`、`health`、`write-probe`（`DATA_ROOT` 已是還原資料，服務已停止、入口一直是 503）：用 `docker compose logs student-api admin` 找原因。要回到還原前：確認兩個容器都是 exited，`mv data restore/restored-<時間>`、`mv data.before-<時間> data`，刪 `data/tutor/MAINTENANCE` 與 `lock/MAINTENANCE`，`sudo ./up.sh`。
 
 限制：
 
 - 兩次 rename 不是單一原子操作。中間被中止（斷電、`kill`）時會停在 `rename-new` 的狀態，`DATA_ROOT` 暫時不存在，依上面處理。
-- 第 7 步啟動後服務就對 tailnet 開放。若健康檢查通過、寫入探測才失敗，這段期間使用者的寫入只存在還原資料那一份；回到還原前就看不到這些寫入。
-- 部署層維護鎖只有本腳本與 `backup-cron.sh` 會看。手動執行 `docker compose up` 不會被它擋住；應用層的 `data/tutor/MAINTENANCE` 才會讓服務拒絕啟動。
+- 503 由應用程式回應（Tailscale sidecar 不停，因為服務容器使用 sidecar 的網路命名空間，sidecar 停掉服務就無法啟動做驗證）。所以健康檢查本身從 tailnet 仍可存取，但它不讀寫任何業務資料。
+- 寫入探測在還原資料留下 `ops_write_probe` 紀錄（每個庫一筆，標明 kind、service、uid、時間）；不影響任何業務資料或匯出。
+- 互斥鎖只防同一台主機上這三支腳本互相重疊；直接下 `docker compose` 指令不受它限制（但服務仍會檢查維護鎖）。
 
 ## 單實例
 
@@ -187,8 +189,8 @@ student-api 與 admin 各只能跑一個實例（tutor.db、admin.db 內的租�
 | 6 | 解鎖前後匯出矩陣 | 教師、研究助理各試 progress／consent／codes／export／audit／unlock，對照 `server/README.md` 的出口表；解鎖前 export 403、解鎖後 200 | |
 | 7 | 檔案 owner／GID／mode | `ls -ln data/*`：tutor 資料夾 10001:10000 2770、檔案 660；research、admin、backups、restore 10002 700。還原切換後：`data` 750、tutor 2770、research／admin 700，群組 10000，資料庫檔 660 | |
 | 8 | 主機沒有公開埠 | `docker compose ps` 沒有 Ports；`ss -ltnp` 沒有 8787／8788；從 NAS 公網 IP 掃不到 | |
-| 9 | 一次排程備份 | `backup-cron.sh` 由 cron 跑一次，記錄 `lock_held_ms`、耗時、檔案大小；manifest 的 encrypted／data_class 正確 | |
-| 10 | 三庫還原與切換 | `run --rm restore` 還原到新目錄（服務照常、`data` 不變）→ `restore-switch.sh` 切換；記錄兩段各自的耗時與停機時間 | |
+| 9 | 一次排程備份 | `backup-cron.sh` 由 cron 跑一次（切換期間會略過），記錄 `lock_held_ms`、耗時、檔案大小；manifest 的 encrypted／data_class 正確 | |
+| 10 | 三庫還原與切換 | `run --rm restore` 還原到新目錄（服務照常、`data` 不變）→ `restore-switch.sh` 切換；切換期間從學生與教職員裝置操作都是 503、`./up.sh` 被拒；記錄兩段各自的耗時與停機時間 | |
 | 11 | 還原後兩種 UID 新寫入 | 切換腳本的寫入探測通過；另外手動：新學生登入並完成一輪作答（student UID 寫 tutor.db）；教職員登入、研究助理匯入一筆同意（admin UID 寫 admin.db、research.db）；`scripts/e2e-check.js --post-restore` | |
 | 12 | 耗時與 NAS 負載 | 記錄部署、備份、還原耗時；`docker stats` 的記憶體（合計 ≤ 1 GB）與 CPU；NAS 既有服務是否受影響 | |
 
@@ -196,5 +198,19 @@ student-api 與 admin 各只能跑一個實例（tutor.db、admin.db 內的租�
 
 ```sh
 git fetch && git checkout <新 commit>
-cd deploy && sudo docker compose build && sudo docker compose up -d
+cd deploy && sudo docker compose build && sudo ./up.sh
+```
+
+## 部署鎖與 up.sh
+
+啟動、更新、排程備份、還原切換都只透過 deploy/ 的腳本，共用 `LOCK_ROOT`（預設 `/volume1/stat-tutor/lock`，在資料目錄之外）裡的兩把鎖：
+
+| 鎖 | 用途 | 誰遵守 |
+|---|---|---|
+| `lock/ops.lock.d` | 互斥：同一時間只有一個 `up.sh`、`backup-cron.sh` 或 `restore-switch.sh` 在執行。持有程序已不存在時自動清除 | 三支腳本 |
+| `lock/MAINTENANCE` | 部署維護鎖：還原切換進行中或未完成 | 三支腳本都拒絕；這個資料夾以唯讀掛進 student-api、admin、backup（`/lock`），服務啟動時拒絕（`"error":"maintenance"`），**執行中的服務對健康檢查以外的請求一律回 503**，backup.js 拒絕備份 |
+
+- `sudo ./up.sh [--build]`：取代直接 `docker compose up -d`（其餘參數原樣交給 compose）。`--init` 只在首次部署用，先建立三個空資料庫（`scripts/init-db.js`；只有部分存在時拒絕）。
+- 服務設定 `REQUIRE_DATA=true`：資料庫不存在就拒絕啟動（`"error":"data_missing"`），不會自動建立空庫。資料卷沒掛上、或資料目錄在切換途中被 Docker 建成空目錄時，服務不會在空資料上開張。
+- 直接 `docker compose up` 不受支援；即使有人這麼做，維護鎖存在時服務本身仍會拒絕啟動。
 ```

@@ -61,7 +61,7 @@ explain ──（模型 done=true 或已追問 3 次）──▶ transfer ──
 | 模型失敗／逾時／輸出不合 schema | 502／504，不寫入回合；可用同一 `request_id`（新 attempt）或新的 id 重送 |
 | attempt 過期後才回來 | 409 `attempt_expired` 或（已被接手）409 `superseded`，結果丟棄 |
 
-**單實例**：原型只允許一個 student-api 實例（保證範圍是受控的單一容器）。啟動時在同一交易內取得 tutor.db 租約（`instance_lease`）並清理殘留 pending；另一個實例的心跳仍新鮮（預設 30 秒內）就拒絕啟動。每次預留與提交的交易都核對租約仍屬於本實例，被接手的舊實例回 503 `lease_lost`、結果丟棄。心跳遇到 SQLITE_BUSY 只記錄、下一拍再試，確定被接手才退出。正常停止（SIGTERM）釋放租約。admin 在 admin.db 也有自己的租約。租約只用來在啟動時防止雙實例，**不用來判斷能否還原**（還原切換以 Docker 的容器狀態為準，見下）。tutor 資料夾有 `MAINTENANCE` 時兩個服務都拒絕啟動、備份也拒絕執行。
+**單實例**：原型只允許一個 student-api 實例（保證範圍是受控的單一容器）。啟動時在同一交易內取得 tutor.db 租約（`instance_lease`）並清理殘留 pending；另一個實例的心跳仍新鮮（預設 30 秒內）就拒絕啟動。每次預留與提交的交易都核對租約仍屬於本實例，被接手的舊實例回 503 `lease_lost`、結果丟棄。心跳遇到 SQLITE_BUSY 只記錄、下一拍再試，確定被接手才退出。正常停止（SIGTERM）釋放租約。admin 在 admin.db 也有自己的租約。租約只用來在啟動時防止雙實例，**不用來判斷能否還原**（還原切換以 Docker 的容器狀態為準，見下）。部署維護鎖（`MAINTENANCE_LOCK`，部署時是資料目錄之外的 `LOCK_ROOT/MAINTENANCE`，唯讀掛進容器）存在時：兩個服務拒絕啟動（內容有 `services=allowed` 的還原驗證階段例外）、**執行中的服務對健康檢查以外的請求一律回 503**、備份拒絕執行。tutor 資料夾的 `MAINTENANCE`（應用層，還原時留在被換下的舊資料）也會讓服務拒絕啟動。`REQUIRE_DATA=true`（compose 設定）時資料庫不存在就拒絕啟動，不自動建立空庫；首次部署由 `scripts/init-db.js` 建立。
 
 學生端回應只有：題目、R 輸出（作業模式）、自己的作答、助教回覆、輪到時的遷移題、分數／等級／評語、規準等級名稱。
 不含標準答案、核心要素、迷思代碼與說明、規準說明、模型與提示版本（`test/leak.test.js`）。
@@ -113,7 +113,7 @@ DATA_CLASSIFICATION=synthetic npm run backup -- --out backups
 - 加密：`BACKUP_PASSPHRASE` 有設就 AES-256-GCM。`DATA_CLASSIFICATION` 不是 `synthetic`（未設定視為正式資料）時缺金鑰就拒絕；明文備份的 manifest 標「未加密：僅限合成資料」。
 - 還原分兩段：
   - `scripts/restore.js`（`restoreToDir`）只把快照還原到一個**新的、隔離的目錄**並驗證：manifest 完整、校驗碼、integrity_check、必要資料表、結構版本、mode／GID（明確設定，不依賴 umask），全部通過才寫 `RESTORED.json`；失敗就刪掉本次新建的目錄。永遠不碰使用中的資料目錄（輸出目錄與資料目錄重疊時拒絕；compose 的 `restore` 服務也不掛資料卷），服務不需要停。
-  - 切換由部署層的 `deploy/restore-switch.sh` 執行：維護鎖 → 停止服務 → 以 `docker compose ps`／`docker inspect` 確認兩個容器都是 exited（狀態不明一律中止）→ 整個資料目錄 rename → 啟動、健康檢查、兩個容器內各做一次寫入探測（`scripts/write-probe.js`）→ 全部通過才解除維護鎖。任何一步失敗都保留維護鎖並印出實際狀態與人工復原步驟。細節見 `deploy/README.md`。
+  - 切換由部署層的 `deploy/restore-switch.sh` 執行（與 `up.sh`、排程備份共用互斥鎖）：部署維護鎖（入口開始回 503）→ 停止服務 → 以 `docker compose ps`／`docker inspect` 確認兩個容器都是 exited（狀態不明一律中止）→ 整個資料目錄 rename → 啟動（入口仍 503）、容器內健康檢查、兩個容器內各做一次寫入探測（`scripts/write-probe.js`，寫入可辨識的 `ops_write_probe` 表）→ 全部通過才解除維護鎖、入口恢復。任何一步失敗都保留維護鎖並印出實際狀態與人工復原步驟。細節見 `deploy/README.md`。
 - 結構版本：三個資料庫都有 `PRAGMA user_version`；舊版原型的資料庫不能沿用，啟動時明確報錯。
 
 ## 第 1 階段還沒做的
